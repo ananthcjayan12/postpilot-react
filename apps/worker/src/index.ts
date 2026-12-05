@@ -10,6 +10,7 @@ import { media, mediaResponse, cleanupUploads } from './media';
 import { api, dispatch } from './posts';
 import { companion, expireJobs } from './companion';
 import { gemini } from './gemini';
+import { connect, cleanupConnect } from './connect';
 export { PublishPost } from './publish';
 export const app = new Hono<AppEnv>();
 app.use(
@@ -29,6 +30,7 @@ app.get('/health', (c) => c.json({ ok: true, service: 'postpilot-worker' }));
 app.route('/api/auth', auth);
 app.route('/api/keys', apiKeys);
 app.route('/api/oauth', oauth);
+app.route('/api/connect', connect);
 app.route('/api/media', media);
 app.route('/api/ai', gemini);
 app.route('/api/companion', companion);
@@ -55,6 +57,7 @@ export default {
         await dispatch(env);
         await cleanupUploads(env);
         await expireJobs(env);
+        await cleanupConnect(env);
         await env.DB.prepare("DELETE FROM companion_jobs WHERE expires_at<?").bind(Date.now()-7*86400000).run();
         await env.DB.batch([
           env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(Date.now()),

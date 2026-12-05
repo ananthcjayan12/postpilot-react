@@ -30,6 +30,17 @@ export async function requireSession(c: Context<AppEnv>, next: Next) {
   }
   await next();
 }
+/** The signed-in owner, or null (no error) — for pages that offer sign-in. */
+export async function optionalSession(c: Context<AppEnv>) {
+  const token = getCookie(c, 'pp_session');
+  if (!token) return null;
+  const session = await c.env.DB.prepare(
+    'SELECT u.id,u.email,u.name,s.csrf FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?',
+  )
+    .bind(await hash(token), Date.now())
+    .first<{ id: string; email: string; name: string; csrf: string }>();
+  return session && ownerAllowed(c.env.ALLOWED_OWNER_EMAIL, session.email) ? session : null;
+}
 export async function requireSessionOrApiKey(c: Context<AppEnv>, next: Next) {
   const authorization = c.req.header('Authorization');
   if (!authorization) return requireSession(c, next);
@@ -51,14 +62,14 @@ export function ownerAllowed(allowlist: string | undefined, email: string) {
     .map((x) => x.trim().toLowerCase())
     .includes(email.toLowerCase());
 }
-export async function startState(c: Context<AppEnv>, kind: string, user: string | null = null) {
+export async function startState(c: Context<AppEnv>, kind: string, user: string | null = null, returnTo: string | null = null) {
   const state = random(),
     nonce = random(),
     verifier = random();
   await c.env.DB.prepare(
-    'INSERT INTO oauth_states(id,kind,user_id,nonce,verifier,expires_at) VALUES(?,?,?,?,?,?)',
+    'INSERT INTO oauth_states(id,kind,user_id,nonce,verifier,expires_at,return_to) VALUES(?,?,?,?,?,?,?)',
   )
-    .bind(await hash(state), kind, user, nonce, verifier, Date.now() + 600000)
+    .bind(await hash(state), kind, user, nonce, verifier, Date.now() + 600000, returnTo)
     .run();
   setCookie(c, `pp_state_${kind}`, state, { ...cookieOptions(c), maxAge: 600 });
   return { state, nonce, verifier };
@@ -71,7 +82,7 @@ export async function consumeState(c: Context<AppEnv>, kind: string) {
     'DELETE FROM oauth_states WHERE id=? AND kind=? AND expires_at>? RETURNING *',
   )
     .bind(await hash(state), kind, Date.now())
-    .first<{ user_id: string | null; nonce: string; verifier: string }>();
+    .first<{ user_id: string | null; nonce: string; verifier: string; return_to: string | null }>();
   deleteCookie(c, `pp_state_${kind}`, cookieOptions(c));
   if (!row) throw new AppError('OAuth state expired or already used.', 400);
   return row;
@@ -83,6 +94,10 @@ auth.get('/google/start', async (c) => {
       503,
     );
   await encryptionKey(c.env);
+  // ?next=/api/connect/app?... returns to the "Allow app" page after sign-in.
+  const next = c.req.query('next');
+  if (next && next.startsWith('/api/connect/') && !next.startsWith('//'))
+    setCookie(c, 'pp_next', next, { ...cookieOptions(c), maxAge: 600 });
   const { state, nonce, verifier } = await startState(c, 'login');
   const challenge = (await hash(verifier)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
   return c.redirect(
@@ -134,7 +149,9 @@ auth.get('/google/callback', async (c) => {
       .bind(await hash(token), id, csrf, Date.now() + 7 * 86400000)
       .run();
     setCookie(c, 'pp_session', token, { ...cookieOptions(c), maxAge: 7 * 86400 });
-    return c.redirect(`${c.env.APP_ORIGIN}/`);
+    const next = getCookie(c, 'pp_next');
+    if (next) deleteCookie(c, 'pp_next', cookieOptions(c));
+    return c.redirect(`${c.env.APP_ORIGIN}${next && next.startsWith('/api/connect/') ? next : '/'}`);
   } catch (error) {
     const message = error instanceof AppError ? error.message : 'Sign-in verification failed. Try again.';
     return c.redirect(`${c.env.APP_ORIGIN}/login?error=${encodeURIComponent(message)}`);

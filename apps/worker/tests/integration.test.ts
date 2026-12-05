@@ -40,6 +40,8 @@ beforeEach(async () => {
     'accounts',
     'settings',
     'oauth_states',
+    'connect_links',
+    'key_grants',
     'api_keys',
     'sessions',
     'users',
@@ -393,7 +395,7 @@ describe('session and API boundaries', () => {
   });
   it('rejects OAuth state replay', async () => {
     const state = 'single-use';
-    await e.DB.prepare('INSERT INTO oauth_states VALUES(?,?,?,?,?,?)')
+    await e.DB.prepare('INSERT INTO oauth_states(id,kind,user_id,nonce,verifier,expires_at) VALUES(?,?,?,?,?,?)')
       .bind(await hash(state), 'google', user, 'nonce', 'verifier', Date.now() + 60000)
       .run();
     const headers = { Cookie: `pp_session=${token}; pp_state_google=${state}` };
@@ -899,5 +901,80 @@ describe('Instagram channels', () => {
     await e.DB.prepare("DELETE FROM credentials WHERE provider='instagram:222'").run();
     await e.DB.prepare("UPDATE targets SET data='{}' WHERE post_id=?").bind(post.id).run();
     await expect(createInstagram({ ...e, APP_ORIGIN: 'https://postpilot.example' } as Env, current, media)).rejects.toThrow('no longer connected');
+  });
+});
+describe('connecting from another app', () => {
+  const igEnv = { ...e, INSTAGRAM_APP_ID: 'ig-app', INSTAGRAM_APP_SECRET: 'ig-secret' } as Env;
+  async function raw(path: string, init: RequestInit = {}, env: Env = igEnv) {
+    const ctx = createExecutionContext();
+    const response = await app.fetch(new Request(`${e.APP_ORIGIN}${path}`, { redirect: 'manual', ...init }), env, ctx);
+    await waitOnExecutionContext(ctx);
+    return response;
+  }
+  const pair = new URLSearchParams({ name: 'PractiReel', redirect_uri: 'https://reels.example/api/postpilot/paired', state: 'state-123456' });
+  it('pairs an app with one Allow click and a one-time code', async () => {
+    const signedOut = await raw(`/api/connect/app?${pair}`);
+    expect(await signedOut.text()).toContain('Sign in with Google');
+    const allow = await (await raw(`/api/connect/app?${pair}`, { headers: { Cookie: `pp_session=${token}` } })).text();
+    expect(allow).toContain('Allow PractiReel?');
+    expect(allow).toContain('https://reels.example');
+    const form = new URLSearchParams({ name: 'PractiReel', redirect_uri: 'https://reels.example/api/postpilot/paired', state: 'state-123456', csrf });
+    const forged = await raw('/api/connect/app', { method: 'POST', body: new URLSearchParams({ ...Object.fromEntries(form), csrf: 'wrong' }), headers: { Cookie: `pp_session=${token}`, Origin: e.APP_ORIGIN } });
+    expect(forged.status).toBe(403);
+    const allowed = await raw('/api/connect/app', { method: 'POST', body: form, headers: { Cookie: `pp_session=${token}`, Origin: e.APP_ORIGIN } });
+    const back = new URL(allowed.headers.get('Location')!);
+    expect(back.origin + back.pathname).toBe('https://reels.example/api/postpilot/paired');
+    expect(back.searchParams.get('state')).toBe('state-123456');
+    const code = back.searchParams.get('code')!;
+    const exchange = (redirect_uri: string) => raw('/api/connect/app/token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, redirect_uri }) });
+    expect((await exchange('https://evil.example/cb')).status).toBe(400);
+    // A wrong redirect_uri used the code up; pair again for the real exchange.
+    const again = await raw('/api/connect/app', { method: 'POST', body: form, headers: { Cookie: `pp_session=${token}`, Origin: e.APP_ORIGIN } });
+    const code2 = new URL(again.headers.get('Location')!).searchParams.get('code')!;
+    const issued = await raw('/api/connect/app/token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: code2, redirect_uri: 'https://reels.example/api/postpilot/paired' }) });
+    expect(issued.status).toBe(201);
+    const { token: key } = await issued.json() as { token: string };
+    expect((await raw('/api/channels', { headers: { Authorization: `Bearer ${key}` } })).status).toBe(200);
+    expect((await raw('/api/connect/app/token', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: code2, redirect_uri: 'https://reels.example/api/postpilot/paired' }) })).status).toBe(400);
+  });
+  it('refuses plain-http return addresses outside localhost', async () => {
+    const bad = new URLSearchParams({ name: 'X', redirect_uri: 'http://reels.example/cb', state: 'state-123456' });
+    expect((await raw(`/api/connect/app?${bad}`)).status).toBe(400);
+  });
+  it('a connect link lets a clinic add its Instagram without a PostPilot login', async () => {
+    const created = await call('/api/keys', 'POST', { name: 'PractiReel' });
+    const { token: key } = await created.json() as { token: string };
+    const linkResponse = await raw('/api/connect/instagram', { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ returnTo: 'https://reels.example/api/instagram/connected?s=abc' }) });
+    expect(linkResponse.status).toBe(201);
+    const { url } = await linkResponse.json() as { url: string };
+    const path = new URL(url).pathname;
+    const open = await raw(path);
+    expect(open.status).toBe(302);
+    const authorize = new URL(open.headers.get('Location')!);
+    expect(authorize.origin).toBe('https://www.instagram.com');
+    expect(authorize.searchParams.get('force_reauth')).toBe('true');
+    const state = authorize.searchParams.get('state')!;
+    expect((await raw(path)).status).toBe(410);
+    mockProvider('https://api.instagram.com/oauth/access_token', { access_token: 'short', user_id: 222 }, 'POST');
+    mockProvider(`https://graph.instagram.com/access_token?${new URLSearchParams({ grant_type: 'ig_exchange_token', client_secret: 'ig-secret', access_token: 'short' })}`, { access_token: 'long', expires_in: 5184000 });
+    mockProvider(`https://graph.instagram.com/v25.0/me?${new URLSearchParams({ fields: 'user_id,username,name' })}`, { user_id: '222', username: 'jithin_the_designer' });
+    // No pp_session: the phone that opened the link only has the state cookie.
+    const done = await raw(`/api/oauth/instagram/callback?code=abc&state=${encodeURIComponent(state)}`, { headers: { Cookie: `pp_state_instagram-channel=${state}` } });
+    expect(done.headers.get('Location')).toBe('https://reels.example/api/instagram/connected?s=abc&instagram=connected&handle=jithin_the_designer');
+    const channels = await (await call('/api/channels')).json() as any;
+    expect(channels.instagram.map((ch: any) => ch.username)).toEqual(['jithin_the_designer']);
+  });
+  it('a denied Instagram login goes back to the app with the error', async () => {
+    const created = await call('/api/keys', 'POST', { name: 'PractiReel' });
+    const { token: key } = await created.json() as { token: string };
+    const { url } = await (await raw('/api/connect/instagram', { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ returnTo: 'https://reels.example/back' }) })).json() as { url: string };
+    const state = new URL((await raw(new URL(url).pathname)).headers.get('Location')!).searchParams.get('state')!;
+    const denied = await raw(`/api/oauth/instagram/callback?error=access_denied&state=${encodeURIComponent(state)}`, { headers: { Cookie: `pp_state_instagram-channel=${state}` } });
+    const back = new URL(denied.headers.get('Location')!);
+    expect(back.origin + back.pathname).toBe('https://reels.example/back');
+    expect(back.searchParams.get('instagram')).toBe('error');
+  });
+  it('the default Instagram callback still needs a session', async () => {
+    expect((await raw('/api/oauth/instagram/callback?code=x&state=y')).status).toBe(401);
   });
 });

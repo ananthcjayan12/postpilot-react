@@ -6,7 +6,32 @@ import { AppError, providerJson, getCredential, saveCredential, now, seal } from
 import { channelProvider } from './channels';
 
 export const oauth = new Hono<AppEnv>();
-oauth.use('*', requireSession);
+// The Instagram callback of an extra channel may come from a connect link (no PostPilot session):
+// the state cookie plus the single-use stored state bind it to the owner who made the link.
+oauth.use('*', async (c, next) => {
+  if (c.req.method === 'GET' && c.req.path.endsWith('/instagram/callback') && getCookie(c, 'pp_state_instagram-channel'))
+    return next();
+  return requireSession(c, next);
+});
+
+/** Instagram Login URL; force_reauth lets the person sign in to a different Instagram account. */
+export function instagramAuthorizeUrl(env: Env, state: string, forceReauth: boolean) {
+  return `https://www.instagram.com/oauth/authorize?${new URLSearchParams({
+    client_id: instagramClientId(env),
+    redirect_uri: `${env.APP_ORIGIN}/api/oauth/instagram/callback`,
+    response_type: 'code',
+    scope: instagramScopes.join(','),
+    state,
+    ...(forceReauth ? { force_reauth: 'true' } : {}),
+  })}`;
+}
+
+/** Where a connect link sends the person back: their app's URL plus the outcome. */
+export function backTo(returnTo: string, result: Record<string, string>) {
+  const url = new URL(returnTo);
+  for (const [key, value] of Object.entries(result)) url.searchParams.set(key, value);
+  return url.toString();
+}
 
 const googleScopes = [
   'https://www.googleapis.com/auth/youtube.upload',
@@ -150,15 +175,7 @@ oauth.get('/:provider/start', async (c) => {
       state,
     })}`;
   } else {
-    url = `https://www.instagram.com/oauth/authorize?${new URLSearchParams({
-      client_id: instagramClientId(c.env),
-      redirect_uri,
-      response_type: 'code',
-      scope: instagramScopes.join(','),
-      state,
-      // Let the owner pick or sign in to a different Instagram account for an extra channel.
-      ...(addChannel ? { force_reauth: 'true' } : {}),
-    })}`;
+    url = instagramAuthorizeUrl(c.env, state, addChannel);
   }
 
   return c.redirect(url);
@@ -166,13 +183,17 @@ oauth.get('/:provider/start', async (c) => {
 
 oauth.get('/:provider/callback', async (c) => {
   const p = c.req.param('provider');
+  let returnTo: string | null = null;
   try {
     if (!['google', 'facebook', 'instagram'].includes(p)) throw new AppError('Unknown provider.');
     const addChannel = p === 'instagram' && !!getCookie(c, 'pp_state_instagram-channel') && getCookie(c, 'pp_state_instagram-channel') === c.req.query('state');
     const state = await consumeState(c, addChannel ? 'instagram-channel' : p);
-    const user = c.get('user').id;
+    returnTo = state.return_to;
+    // An extra channel belongs to the owner who started it (possibly through a connect link).
+    const user = addChannel ? state.user_id! : c.get('user').id;
     const code = c.req.query('code');
-    if (state.user_id !== user || !code) throw new AppError('Authorization was not completed by this user.');
+    if (c.req.query('error')) throw new AppError('Sign-in was cancelled. Try again when ready.');
+    if (!state.user_id || state.user_id !== user || !code) throw new AppError('Authorization was not completed by this user.');
     const redirect_uri = `${c.env.APP_ORIGIN}/api/oauth/${p}/callback`;
 
     if (p === 'google') {
@@ -319,6 +340,8 @@ oauth.get('/:provider/callback', async (c) => {
           : 'Instagram Professional account · direct Instagram Login',
         connectedAt: now(),
       });
+      if (addChannel && returnTo)
+        return c.redirect(backTo(returnTo, { instagram: 'connected', handle: profile.username || instagramUserId }));
       if (addChannel)
         return c.redirect(
           `${c.env.APP_ORIGIN}/accounts?connected=instagram&channel=${encodeURIComponent(profile.username || instagramUserId)}`,
@@ -327,11 +350,9 @@ oauth.get('/:provider/callback', async (c) => {
 
     return c.redirect(`${c.env.APP_ORIGIN}/accounts?connected=${p === 'google' ? 'youtube' : p}`);
   } catch (error) {
-    return c.redirect(
-      `${c.env.APP_ORIGIN}/accounts?error=${encodeURIComponent(
-        error instanceof AppError ? error.message : 'Could not connect provider. Try again.',
-      )}`,
-    );
+    const message = error instanceof AppError ? error.message : 'Could not connect provider. Try again.';
+    if (returnTo) return c.redirect(backTo(returnTo, { instagram: 'error', message }));
+    return c.redirect(`${c.env.APP_ORIGIN}/accounts?error=${encodeURIComponent(message)}`);
   }
 });
 
