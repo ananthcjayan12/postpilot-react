@@ -3,6 +3,7 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Env, PostRow, MediaRow, Target } from './env';
 import { now, getCredential, signMedia, seal, unseal, AppError } from './lib';
 import { googleToken, facebookGraph, instagramGraph, instagramToken } from './oauth';
+import { instagramProviderFor } from './channels';
 const retry = {
   retries: {
     limit: 4,
@@ -108,10 +109,13 @@ async function facebookToken(env: Env, user: string) {
   if (!grant) throw new NonRetryableError('Connect Facebook before publishing.');
   return grant.value;
 }
-async function instagramGrant(env: Env, user: string) {
-  const grant = await getCredential(env, user, 'instagram');
+/** accountId: the post's Instagram channel (posts.instagram_account); empty = the default account. */
+async function instagramGrant(env: Env, user: string, accountId?: string | null) {
+  const provider = await instagramProviderFor(env, user, accountId);
+  if (!provider) throw new NonRetryableError('That Instagram account is no longer connected. Reconnect it under Accounts.');
+  const grant = await getCredential(env, user, provider);
   if (!grant) throw new NonRetryableError('Connect Instagram before publishing.');
-  return { ...grant.value, accessToken: await instagramToken(env, user) };
+  return { ...grant.value, accessToken: await instagramToken(env, user, provider) };
 }
 async function delivery(env: Env, id: string) {
   if (!env.APP_ORIGIN.startsWith('https://'))
@@ -119,7 +123,7 @@ async function delivery(env: Env, id: string) {
   const expires = Date.now() + 2 * 86400000;
   return `${env.APP_ORIGIN}/media-delivery/${id}?${new URLSearchParams({ expires: String(expires), signature: await signMedia(env, id, expires) })}`;
 }
-export async function deletePublishedTarget(env: Env, user: string, platform: string, remoteId: string) {
+export async function deletePublishedTarget(env: Env, user: string, platform: string, remoteId: string, instagramAccount?: string | null) {
   let response: Response;
   if (platform === 'youtube') {
     response = await fetch(`https://www.googleapis.com/youtube/v3/videos?${new URLSearchParams({ id: remoteId })}`, {
@@ -131,7 +135,7 @@ export async function deletePublishedTarget(env: Env, user: string, platform: st
       method: 'DELETE', headers: { Authorization: `Bearer ${grant.pageAccessToken}` },
     });
   } else {
-    const grant = await instagramGrant(env, user);
+    const grant = await instagramGrant(env, user, instagramAccount);
     response = await fetch(instagramGraph(env, remoteId), {
       method: 'DELETE', headers: { Authorization: `Bearer ${grant.accessToken}` },
     });
@@ -258,7 +262,7 @@ export async function youtubeChunk(env: Env, post: PostRow, media: MediaRow) {
 export async function createInstagram(env: Env, post: PostRow, media: MediaRow) {
   const t = await target(env, post.id, 'instagram');
   if (t.value.container || t.status === 'success') return;
-  const grant = await instagramGrant(env, post.user_id);
+  const grant = await instagramGrant(env, post.user_id, post.instagram_account);
   if (!grant.userId) throw new NonRetryableError('Instagram connection is missing an account ID.');
   const carouselIds: string[] = JSON.parse(post.carousel_media_ids || '[]');
   if (carouselIds.length) {
@@ -303,7 +307,7 @@ export async function createInstagram(env: Env, post: PostRow, media: MediaRow) 
 async function instagramStatus(env: Env, post: PostRow) {
   const t = await target(env, post.id, 'instagram');
   if (t.status === 'success') return 'PUBLISHED';
-  const grant = await instagramGrant(env, post.user_id);
+  const grant = await instagramGrant(env, post.user_id, post.instagram_account);
   const result = await readInstagram(
     env,
     `${t.value.container}?fields=status_code`,
@@ -314,7 +318,7 @@ async function instagramStatus(env: Env, post: PostRow) {
 export async function publishInstagram(env: Env, post: PostRow) {
   const t = await target(env, post.id, 'instagram');
   if (t.status === 'success') return;
-  const grant = await instagramGrant(env, post.user_id);
+  const grant = await instagramGrant(env, post.user_id, post.instagram_account);
   if (t.status === 'sending') {
     const state = await readInstagram(
       env,

@@ -196,6 +196,7 @@ export const api = {
     thumbnailMediaId?: string | null;
     thumbnailText?: string;
     thumbnailIdeas?: string;
+    instagramAccount?: string | null;
   }) =>
     request<PostRecord>('/api/posts', {
       method: 'POST',
@@ -216,6 +217,7 @@ export const api = {
     thumbnailMediaId?: string | null;
     thumbnailText?: string;
     thumbnailIdeas?: string;
+    instagramAccount?: string | null;
   }) => request<PostRecord>(`/api/posts/${id}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
@@ -232,4 +234,6 @@ export const api = {
   deleteProviderPost: (id: string, platform: Platform) => request<{ ok: true }>(`/api/posts/${id}/targets/${platform}`, { method: 'DELETE' }),
   disconnect: (provider: 'google' | 'facebook' | 'instagram') =>
     request<{ ok: true }>(`/api/oauth/${provider}/disconnect`, { method: 'POST' }),
+  disconnectInstagramChannel: (accountId: string) =>
+    request<{ ok: true }>(`/api/oauth/instagram/channels/${encodeURIComponent(accountId)}/disconnect`, { method: 'POST' }),
 };

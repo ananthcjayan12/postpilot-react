@@ -37,6 +37,8 @@ export interface PostRecord {
   thumbnailMediaId?: string;
   thumbnailText?: string;
   thumbnailIdeas?: string;
+  /** Instagram account this post publishes to (undefined = the default connected account). */
+  instagramAccount?: { id: string; username?: string };
   targetStatuses: Partial<Record<Platform, 'pending' | 'uploading' | 'processing' | 'sending' | 'success' | 'failed' | 'review' | 'deleted'>>;
 }
 
@@ -50,8 +52,18 @@ export interface AccountInfo {
   detail?: string;
 }
 
+export interface InstagramChannel {
+  accountId: string;
+  username?: string;
+  displayName: string;
+  connectedAt?: string;
+  /** The account used when a post does not name one (the main "Connect Instagram" connection). */
+  isDefault: boolean;
+}
+
 export interface AccountsResponse {
   accounts: Record<Platform, AccountInfo>;
+  instagramChannels: InstagramChannel[];
   readiness: {
     googleConfigured: boolean;
     facebookConfigured: boolean;

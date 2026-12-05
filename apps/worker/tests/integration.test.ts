@@ -826,3 +826,78 @@ describe('local companion', () => {
     expect((await call(`/api/companion/requests/${q.jobId}`,'GET',undefined,true,{Cookie:'pp_session=other-token'})).status).toBe(404);
   });
 });
+describe('Instagram channels', () => {
+  const igEnv = { ...e, INSTAGRAM_APP_ID: 'ig-app', INSTAGRAM_APP_SECRET: 'ig-secret' } as Env;
+  async function connectChannel(env: Env, username: string, igId: string) {
+    await e.DB.prepare('INSERT INTO accounts(user_id,platform,data) VALUES(?,?,?)')
+      .bind(user, `instagram:${igId}`, JSON.stringify({ platform: 'instagram', connected: true, accountId: igId, username, displayName: `@${username}` }))
+      .run();
+    await saveCredential(env, user, `instagram:${igId}`, { accessToken: `token-${igId}`, userId: igId, expiryDate: Date.now() + 30 * 86400000 });
+  }
+  async function connectDefault(username: string, igId: string) {
+    await e.DB.prepare('INSERT INTO accounts(user_id,platform,data) VALUES(?,?,?)')
+      .bind(user, 'instagram', JSON.stringify({ platform: 'instagram', connected: true, accountId: igId, displayName: `@${username}` }))
+      .run();
+    await saveCredential(e, user, 'instagram', { accessToken: 'default-token', userId: igId, expiryDate: Date.now() + 30 * 86400000 });
+  }
+  async function oauthFetch(path: string, cookie: string) {
+    const ctx = createExecutionContext();
+    const response = await app.fetch(new Request(`${e.APP_ORIGIN}${path}`, { headers: { Cookie: `pp_session=${token}; ${cookie}` }, redirect: 'manual' }), igEnv, ctx);
+    await waitOnExecutionContext(ctx);
+    return response;
+  }
+  it('adds an extra Instagram account without replacing the default', async () => {
+    await connectDefault('drpoojasatheesh', '111');
+    const start = await oauthFetch('/api/oauth/instagram/start?add=1', '');
+    expect(start.status).toBe(302);
+    const authorize = new URL(start.headers.get('Location')!);
+    expect(authorize.searchParams.get('force_reauth')).toBe('true');
+    const state = authorize.searchParams.get('state')!;
+    expect(start.headers.get('Set-Cookie')).toContain('pp_state_instagram-channel=');
+    mockProvider('https://api.instagram.com/oauth/access_token', { access_token: 'short', user_id: 222 }, 'POST');
+    mockProvider(`https://graph.instagram.com/access_token?${new URLSearchParams({ grant_type: 'ig_exchange_token', client_secret: 'ig-secret', access_token: 'short' })}`, { access_token: 'long', expires_in: 5184000 });
+    mockProvider(`https://graph.instagram.com/v25.0/me?${new URLSearchParams({ fields: 'user_id,username,name' })}`, { user_id: '222', username: 'jithin_the_designer' });
+    const done = await oauthFetch(`/api/oauth/instagram/callback?code=abc&state=${encodeURIComponent(state)}`, `pp_state_instagram-channel=${state}`);
+    expect(done.headers.get('Location')).toBe(`${e.APP_ORIGIN}/accounts?connected=instagram&channel=jithin_the_designer`);
+    const providers = (await e.DB.prepare('SELECT provider FROM credentials WHERE user_id=? ORDER BY provider').bind(user).all<{ provider: string }>()).results.map((r) => r.provider);
+    expect(providers).toEqual(['instagram', 'instagram:222']);
+    const accounts = await (await call('/api/accounts')).json() as any;
+    expect(accounts.accounts.instagram.accountId).toBe('111');
+    expect(Object.keys(accounts.accounts).sort()).toEqual(['facebook', 'instagram', 'youtube']);
+    expect(accounts.instagramChannels.map((c: any) => [c.accountId, c.username, c.isDefault])).toEqual([
+      ['111', 'drpoojasatheesh', true],
+      ['222', 'jithin_the_designer', false],
+    ]);
+    expect((await call('/api/oauth/instagram/channels/222/disconnect', 'POST')).status).toBe(200);
+    expect((await (await call('/api/channels')).json() as any).instagram).toHaveLength(1);
+  });
+  it('posts name their Instagram account by username, profile URL or ID', async () => {
+    await connectDefault('drpoojasatheesh', '111');
+    await connectChannel(e, 'jithin_the_designer', '222');
+    const { media } = await seed('instagram');
+    const input = { title: 'Reel', mediaId: media.id, platforms: ['instagram'], action: 'draft' };
+    const byUrl = await call('/api/posts', 'POST', { ...input, instagramAccount: 'https://www.instagram.com/Jithin_The_Designer?knvt=MWlteGRuN3I0b2Vicg==' });
+    expect(byUrl.status).toBe(201);
+    expect((await byUrl.json() as any).instagramAccount).toEqual({ id: '222', username: 'jithin_the_designer' });
+    const byHandle = await call('/api/posts', 'POST', { ...input, instagramAccount: '@drpoojasatheesh' });
+    expect((await byHandle.json() as any).instagramAccount).toEqual({ id: '111', username: 'drpoojasatheesh' });
+    const unknown = await call('/api/posts', 'POST', { ...input, instagramAccount: '@someone_else' });
+    expect(unknown.status).toBe(400);
+    expect((await unknown.json() as any).error).toContain('@someone_else is not connected');
+    expect((await call('/api/posts', 'POST', { ...input, platforms: ['facebook'], instagramAccount: '222' })).status).toBe(400);
+  });
+  it('publishes with the channel token and account, not the default', async () => {
+    await connectDefault('drpoojasatheesh', '111');
+    await connectChannel(e, 'jithin_the_designer', '222');
+    const { post, media } = await seed('instagram');
+    await e.DB.prepare('UPDATE posts SET instagram_account=?,instagram_username=? WHERE id=?').bind('222', 'jithin_the_designer', post.id).run();
+    const current = (await e.DB.prepare('SELECT * FROM posts WHERE id=?').bind(post.id).first<PostRow>())!;
+    mockProvider('https://graph.instagram.com/v25.0/222/media', { id: 'container-222' }, 'POST');
+    await createInstagram({ ...e, APP_ORIGIN: 'https://postpilot.example' } as Env, current, media);
+    const target: any = await e.DB.prepare('SELECT * FROM targets WHERE post_id=?').bind(post.id).first();
+    expect(JSON.parse(target.data)).toEqual({ container: 'container-222' });
+    await e.DB.prepare("DELETE FROM credentials WHERE provider='instagram:222'").run();
+    await e.DB.prepare("UPDATE targets SET data='{}' WHERE post_id=?").bind(post.id).run();
+    await expect(createInstagram({ ...e, APP_ORIGIN: 'https://postpilot.example' } as Env, current, media)).rejects.toThrow('no longer connected');
+  });
+});

@@ -4,6 +4,7 @@ import { postInput, settingsInput, defaultSettings, shortsEligibility, thumbnail
 import type { AppEnv, Env, PostRow, Target } from './env';
 import { AppError, getCredential, now, saveCredential } from './lib';
 import { requireSessionOrApiKey } from './auth';
+import { listInstagramChannels, resolveInstagramChannel } from './channels';
 export const api = new Hono<AppEnv>();
 api.use('*', requireSessionOrApiKey);
 api.get('/posts/:id', async (c) => {
@@ -32,6 +33,12 @@ async function validatePostMedia(env: Env, user: string, v: { mediaId: string; c
     }
   }
   return media;
+}
+/** The Instagram channel a post input names, checked against the connected accounts. */
+async function postChannel(env: Env, user: string, v: { instagramAccount?: string | null; platforms: string[] }) {
+  if (!v.instagramAccount) return null;
+  if (!v.platforms.includes('instagram')) throw new AppError('instagramAccount needs the instagram platform.');
+  return resolveInstagramChannel(env, user, v.instagramAccount);
 }
 export async function postJson(env: Env, p: PostRow, suppliedTargets?: Target[]) {
   const targets =
@@ -68,6 +75,9 @@ export async function postJson(env: Env, p: PostRow, suppliedTargets?: Target[])
     thumbnailMediaId: p.thumbnail_media_id || undefined,
     thumbnailText: p.thumbnail_text || '',
     thumbnailIdeas: p.thumbnail_ideas || '',
+    instagramAccount: p.instagram_account
+      ? { id: p.instagram_account, username: p.instagram_username || undefined }
+      : undefined,
     targetStatuses: Object.fromEntries(targets.map((t) => [t.platform, t.status])),
   };
 }
@@ -91,6 +101,7 @@ api.post('/posts', async (c) => {
   const v = postInput.parse(await c.req.json()),
     user = c.get('user').id;
   await validatePostMedia(c.env, user, v);
+  const channel = await postChannel(c.env, user, v);
   if (v.thumbnailMediaId) {
     const thumbnail = await c.env.DB.prepare("SELECT id,mime,size FROM media WHERE id=? AND user_id=? AND mime LIKE 'image/%'").bind(v.thumbnailMediaId, user).first<{id: string; mime: string; size: number}>();
     if (!thumbnail) throw new AppError('Select a valid thumbnail image.');
@@ -103,7 +114,7 @@ api.post('/posts', async (c) => {
     status = v.action === 'draft' ? 'draft' : v.action === 'schedule' ? 'scheduled' : 'publishing';
   const statements = [
     c.env.DB.prepare(
-      'INSERT INTO posts(id,user_id,media_id,title,caption,status,scheduled_for,created_at,updated_at,attempts,hashtags,thumbnail_media_id,thumbnail_text,thumbnail_ideas,carousel_media_ids) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      'INSERT INTO posts(id,user_id,media_id,title,caption,status,scheduled_for,created_at,updated_at,attempts,hashtags,thumbnail_media_id,thumbnail_text,thumbnail_ideas,carousel_media_ids,instagram_account,instagram_username) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     ).bind(
       id,
       user,
@@ -120,6 +131,8 @@ api.post('/posts', async (c) => {
       v.thumbnailText ?? '',
       v.thumbnailIdeas ?? '',
       JSON.stringify(v.carouselMediaIds),
+      channel?.accountId ?? null,
+      channel?.username ?? null,
     ),
     ...v.platforms.map((p) =>
       c.env.DB.prepare('INSERT INTO targets(post_id,platform,data) VALUES(?,?,?)').bind(
@@ -165,6 +178,7 @@ api.put('/posts/:id', async (c) => {
     .first();
   if (active) throw new AppError('This project is currently publishing and cannot be edited.', 409);
   await validatePostMedia(c.env, user, v);
+  const channel = await postChannel(c.env, user, v);
   if (v.thumbnailMediaId) {
     const thumbnail = await c.env.DB.prepare("SELECT id,mime,size FROM media WHERE id=? AND user_id=? AND mime LIKE 'image/%'").bind(v.thumbnailMediaId, user).first<{id: string; mime: string; size: number}>();
     if (!thumbnail) throw new AppError('Select a valid thumbnail image.');
@@ -175,7 +189,7 @@ api.put('/posts/:id', async (c) => {
   const time = now();
   await c.env.DB.batch([
     c.env.DB.prepare(
-      'UPDATE posts SET media_id=?,title=?,caption=?,status=?,scheduled_for=?,updated_at=?,last_error=NULL,hashtags=?,thumbnail_media_id=?,thumbnail_text=?,thumbnail_ideas=?,carousel_media_ids=? WHERE id=? AND user_id=?',
+      'UPDATE posts SET media_id=?,title=?,caption=?,status=?,scheduled_for=?,updated_at=?,last_error=NULL,hashtags=?,thumbnail_media_id=?,thumbnail_text=?,thumbnail_ideas=?,carousel_media_ids=?,instagram_account=?,instagram_username=? WHERE id=? AND user_id=?',
     ).bind(
       v.mediaId,
       v.title,
@@ -188,6 +202,8 @@ api.put('/posts/:id', async (c) => {
       v.thumbnailText ?? post.thumbnail_text ?? '',
       v.thumbnailIdeas ?? post.thumbnail_ideas ?? '',
       JSON.stringify(v.carouselMediaIds),
+      channel?.accountId ?? null,
+      channel?.username ?? null,
       id,
       user,
     ),
@@ -295,13 +311,13 @@ api.post('/posts/:id/targets/:platform/resolve', async (c) => {
 api.delete('/posts/:id/targets/:platform', async (c) => {
   const id = c.req.param('id'), platform = c.req.param('platform'), user = c.get('user').id;
   if (!['youtube', 'instagram', 'facebook'].includes(platform)) throw new AppError('Unknown provider.', 404);
-  const target = await c.env.DB.prepare('SELECT t.* FROM targets t JOIN posts p ON p.id=t.post_id WHERE t.post_id=? AND t.platform=? AND p.user_id=?')
-    .bind(id, platform, user).first<Target>();
+  const target = await c.env.DB.prepare('SELECT t.*,p.instagram_account FROM targets t JOIN posts p ON p.id=t.post_id WHERE t.post_id=? AND t.platform=? AND p.user_id=?')
+    .bind(id, platform, user).first<Target & { instagram_account: string | null }>();
   if (!target) throw new AppError('Provider result not found.', 404);
   const data = JSON.parse(target.data || '{}');
   if (!data.id) throw new AppError('This provider has no published item to delete.', 409);
   const { deletePublishedTarget } = await import('./publish');
-  await deletePublishedTarget(c.env, user, platform, data.id);
+  await deletePublishedTarget(c.env, user, platform, data.id, target.instagram_account);
   await c.env.DB.prepare("UPDATE targets SET status='deleted',error=NULL,data=? WHERE post_id=? AND platform=?")
     .bind(JSON.stringify({ ...data, deletedAt: now() }), id, platform).run();
   await c.env.DB.prepare("UPDATE posts SET status=CASE WHEN EXISTS(SELECT 1 FROM targets WHERE post_id=? AND status='success') THEN 'partial' ELSE 'failed' END,updated_at=? WHERE id=?")
@@ -318,7 +334,8 @@ api.get('/accounts', async (c) => {
   const accounts: any = Object.fromEntries(
     ['youtube', 'instagram', 'facebook'].map((p) => [p, { platform: p, connected: false }]),
   );
-  for (const row of rows) accounts[row.platform] = JSON.parse(row.data);
+  // Extra Instagram channels ('instagram:<id>') are listed in instagramChannels, not here.
+  for (const row of rows) if (row.platform in accounts) accounts[row.platform] = JSON.parse(row.data);
 
   const providers = new Set(
     (
@@ -342,6 +359,7 @@ api.get('/accounts', async (c) => {
 
   return c.json({
     accounts,
+    instagramChannels: await listInstagramChannels(c.env, user),
     readiness: {
       googleConfigured: !!(c.env.GOOGLE_CLIENT_ID && c.env.GOOGLE_CLIENT_SECRET),
       facebookConfigured: !!(
@@ -353,6 +371,10 @@ api.get('/accounts', async (c) => {
       publicBaseUrl: c.env.APP_ORIGIN,
     },
   });
+});
+// Instagram accounts this workspace can publish to (default first). Name one in a post's instagramAccount.
+api.get('/channels', async (c) => {
+  return c.json({ instagram: await listInstagramChannels(c.env, c.get('user').id) });
 });
 api.get('/analytics', async (c) => {
   const user = c.get('user').id;

@@ -1,7 +1,9 @@
 import { Hono } from 'hono';
 import type { AppEnv, Env } from './env';
 import { requireSession, startState, consumeState } from './auth';
+import { getCookie } from 'hono/cookie';
 import { AppError, providerJson, getCredential, saveCredential, now, seal } from './lib';
+import { channelProvider } from './channels';
 
 export const oauth = new Hono<AppEnv>();
 oauth.use('*', requireSession);
@@ -82,8 +84,9 @@ export async function googleToken(env: Env, user: string): Promise<string> {
   return value.accessToken;
 }
 
-export async function instagramToken(env: Env, user: string): Promise<string> {
-  const old = await getCredential(env, user, 'instagram');
+/** provider: 'instagram' for the default account, 'instagram:<id>' for an extra channel. */
+export async function instagramToken(env: Env, user: string, provider = 'instagram'): Promise<string> {
+  const old = await getCredential(env, user, provider);
   if (!old?.value?.accessToken) throw new AppError('Connect Instagram first.');
   const expiry = Number(old.value.expiryDate || 0);
   if (!expiry || expiry > Date.now() + 7 * 86400000) return old.value.accessToken;
@@ -101,7 +104,7 @@ export async function instagramToken(env: Env, user: string): Promise<string> {
       expiryDate: Date.now() + Number(refreshed.expires_in || 5184000) * 1000,
       refreshedAt: now(),
     };
-    await saveCredential(env, user, 'instagram', value);
+    await saveCredential(env, user, provider, value);
     return value.accessToken;
   } catch (error) {
     if (expiry > Date.now() + 60000) return old.value.accessToken;
@@ -121,7 +124,9 @@ oauth.get('/:provider/start', async (c) => {
   if (!['google', 'facebook', 'instagram'].includes(p)) throw new AppError('Unknown provider.', 404);
   if (!requiredCredentials(c.env, p)) throw new AppError('Provider credentials are not configured.', 503);
 
-  const { state } = await startState(c, p, c.get('user').id);
+  // ?add=1 connects another Instagram account as an extra channel instead of replacing the default.
+  const addChannel = p === 'instagram' && c.req.query('add') === '1';
+  const { state } = await startState(c, addChannel ? 'instagram-channel' : p, c.get('user').id);
   const redirect_uri = `${c.env.APP_ORIGIN}/api/oauth/${p}/callback`;
   let url: string;
 
@@ -151,6 +156,8 @@ oauth.get('/:provider/start', async (c) => {
       response_type: 'code',
       scope: instagramScopes.join(','),
       state,
+      // Let the owner pick or sign in to a different Instagram account for an extra channel.
+      ...(addChannel ? { force_reauth: 'true' } : {}),
     })}`;
   }
 
@@ -161,7 +168,8 @@ oauth.get('/:provider/callback', async (c) => {
   const p = c.req.param('provider');
   try {
     if (!['google', 'facebook', 'instagram'].includes(p)) throw new AppError('Unknown provider.');
-    const state = await consumeState(c, p);
+    const addChannel = p === 'instagram' && !!getCookie(c, 'pp_state_instagram-channel') && getCookie(c, 'pp_state_instagram-channel') === c.req.query('state');
+    const state = await consumeState(c, addChannel ? 'instagram-channel' : p);
     const user = c.get('user').id;
     const code = c.req.query('code');
     if (state.user_id !== user || !code) throw new AppError('Authorization was not completed by this user.');
@@ -290,7 +298,8 @@ oauth.get('/:provider/callback', async (c) => {
       const instagramUserId = String(profile.user_id || profile.id || short.user_id || '');
       if (!instagramUserId) throw new AppError('Instagram returned no Professional account ID.');
 
-      await saveCredential(c.env, user, 'instagram', {
+      const provider = addChannel ? channelProvider(instagramUserId) : 'instagram';
+      await saveCredential(c.env, user, provider, {
         accessToken,
         userId: instagramUserId,
         username: profile.username,
@@ -299,14 +308,21 @@ oauth.get('/:provider/callback', async (c) => {
           : Date.now() + 3600000,
         connectedAt: now(),
       });
-      await account(c.env, user, 'instagram', {
+      await account(c.env, user, provider, {
         platform: 'instagram',
         connected: true,
         accountId: instagramUserId,
+        username: profile.username,
         displayName: profile.username ? `@${profile.username}` : profile.name || 'Instagram',
-        detail: 'Instagram Professional account · direct Instagram Login',
+        detail: addChannel
+          ? 'Extra Instagram channel · direct Instagram Login'
+          : 'Instagram Professional account · direct Instagram Login',
         connectedAt: now(),
       });
+      if (addChannel)
+        return c.redirect(
+          `${c.env.APP_ORIGIN}/accounts?connected=instagram&channel=${encodeURIComponent(profile.username || instagramUserId)}`,
+        );
     }
 
     return c.redirect(`${c.env.APP_ORIGIN}/accounts?connected=${p === 'google' ? 'youtube' : p}`);
@@ -317,6 +333,19 @@ oauth.get('/:provider/callback', async (c) => {
       )}`,
     );
   }
+});
+
+// Remove one extra Instagram channel (the default account uses /instagram/disconnect).
+oauth.post('/instagram/channels/:accountId/disconnect', async (c) => {
+  const user = c.get('user').id;
+  const accountId = c.req.param('accountId');
+  if (!/^\d{1,40}$/.test(accountId)) throw new AppError('Unknown Instagram channel.', 404);
+  const provider = channelProvider(accountId);
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM credentials WHERE user_id=? AND provider=?').bind(user, provider),
+    c.env.DB.prepare('DELETE FROM accounts WHERE user_id=? AND platform=?').bind(user, provider),
+  ]);
+  return c.json({ ok: true });
 });
 
 oauth.post('/:provider/disconnect', async (c) => {

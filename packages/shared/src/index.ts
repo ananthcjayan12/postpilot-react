@@ -32,6 +32,8 @@ export const postInput = z.object({
   thumbnailMediaId: z.string().uuid().nullable().optional(),
   thumbnailText: z.string().max(100).optional(),
   thumbnailIdeas: z.string().max(1000).optional(),
+  /** Instagram account to publish to: its Instagram user ID, @username or profile URL. Omit for the default account. */
+  instagramAccount: z.string().trim().max(300).nullable().optional(),
 });
 export const thumbnailPeopleOptions = {
   auto: 'Automatic', indian: 'Indian', western: 'Western', african: 'African', chinese: 'Chinese',

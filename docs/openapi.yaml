@@ -64,6 +64,10 @@ components:
         thumbnailMediaId: { type: [string, 'null'], format: uuid }
         thumbnailText: { type: string, maxLength: 100 }
         thumbnailIdeas: { type: string, maxLength: 1000 }
+        instagramAccount:
+          type: [string, 'null']
+          maxLength: 300
+          description: Instagram channel to publish to (Instagram user ID, @username or profile URL). Requires the instagram platform. Omit for the default account.
     Post:
       type: object
       required: [id, title, caption, mediaId, carouselMediaIds, platforms, status, createdAt, updatedAt, results, attempts, targetStatuses]
@@ -173,7 +177,12 @@ paths:
     get:
       summary: Connected provider accounts and readiness
       responses:
-        '200': { description: Account map and readiness flags }
+        '200': { description: Account map, instagramChannels and readiness flags }
+  /api/channels:
+    get:
+      summary: Instagram accounts (channels) this workspace can publish to, default first
+      responses:
+        '200': { description: '{"instagram":[{"accountId","username","displayName","connectedAt","isDefault"}]}' }
   /api/media:
     get:
       summary: List uploaded media

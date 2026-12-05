@@ -56,6 +56,7 @@ export function CreatePost() {
   const [youtubeFormat, setYoutubeFormat] = useState<'video' | 'short'>('video');
   const [selected, setSelected] = useState<Platform[]>(['youtube', 'instagram', 'facebook']);
   const [schedule, setSchedule] = useState('');
+  const [instagramAccount, setInstagramAccount] = useState('');
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [accounts, setAccounts] = useState<AccountsResponse | null>(null);
@@ -80,6 +81,7 @@ export function CreatePost() {
         if (project) {
           setTitle(project.title); setCaption(project.caption); setSelected(project.platforms);
           setHashtags(project.hashtags || '');
+          setInstagramAccount(project.instagramAccount?.id || '');
           setGeneratedThumbnailText(project.thumbnailText || '');
           setThumbnailIdeas(project.thumbnailIdeas || '');
           if (project.thumbnailMediaId) setThumbnail(media.find((item) => item.id === project.thumbnailMediaId) || null);
@@ -99,7 +101,9 @@ export function CreatePost() {
   useEffect(() => () => { if (localPreview) URL.revokeObjectURL(localPreview); }, [localPreview]);
 
   const metaSelected = selected.includes('instagram') || selected.includes('facebook');
-  const missingConnections = useMemo(() => selected.filter((p) => !accounts?.accounts[p]?.connected), [accounts, selected]);
+  const instagramChannels = accounts?.instagramChannels || [];
+  const isConnected = (p: Platform) => p === 'instagram' ? instagramChannels.length > 0 || !!accounts?.accounts.instagram?.connected : !!accounts?.accounts[p]?.connected;
+  const missingConnections = useMemo(() => selected.filter((p) => !isConnected(p)), [accounts, selected]);
 
   const chooseFile = async (files?: FileList | File[]) => {
     if (!files?.length || busy) return;
@@ -215,7 +219,7 @@ export function CreatePost() {
     if (action === 'publish' && confirmPublish && !window.confirm('Publish this post to the selected accounts?')) return;
     setBusy(action === 'publish' ? 'Publishing to selected platforms…' : action === 'schedule' ? 'Adding to schedule…' : 'Saving draft…');
     try {
-      const input = { title, caption, hashtags, thumbnailText: generatedThumbnailText, thumbnailIdeas, thumbnailMediaId: thumbnail?.id || null, mediaId: asset.id, carouselMediaIds: carouselAssets.map((item) => item.id), platforms: selected, youtubeFormat, videoMetadata, scheduledFor: schedule ? new Date(schedule).toISOString() : undefined };
+      const input = { title, caption, hashtags, thumbnailText: generatedThumbnailText, thumbnailIdeas, thumbnailMediaId: thumbnail?.id || null, mediaId: asset.id, carouselMediaIds: carouselAssets.map((item) => item.id), platforms: selected, youtubeFormat, videoMetadata, scheduledFor: schedule ? new Date(schedule).toISOString() : undefined, instagramAccount: selected.includes('instagram') ? (instagramAccount || (instagramChannels.some((channel) => channel.isDefault) ? null : instagramChannels[0]?.accountId ?? null)) : null };
       let post;
       if (postId) {
         post = await api.updatePost(postId, { ...input, action: action === 'schedule' ? 'schedule' : 'draft' });
@@ -327,13 +331,14 @@ export function CreatePost() {
           <h3>Choose platforms</h3><p className="muted">PostPilot will use each platform’s official API.</p>
           <div className="platform-select-list">
             {platforms.map(({ id, label, icon: Icon, helper }) => {
-              const on = selected.includes(id); const connected = accounts?.accounts[id]?.connected;
+              const on = selected.includes(id); const connected = isConnected(id);
               return <button key={id} className={`platform-select ${id} ${on ? 'selected' : ''}`} onClick={() => toggle(id)}><span className="platform-icon"><Icon /></span><span className="platform-copy"><strong>{label}</strong><small>{connected ? helper : 'Not connected yet'}</small></span><span className={`select-check ${on ? 'on' : ''}`}>{on && <Check size={14} />}</span></button>;
             })}
           </div>
           {asset?.mimeType.startsWith('image/') && <p className="muted">Images publish to Instagram or Facebook. For YouTube, upload a video and choose its thumbnail in the editor.</p>}
           {carouselAssets.length > 0 && <p className="muted">These {carouselAssets.length + 1} images will publish together as one Instagram carousel.</p>}
           {missingConnections.length > 0 && <a className="inline-link" href="/accounts">Connect selected accounts first →</a>}
+          {selected.includes('instagram') && instagramChannels.length > 1 && <label className="field"><span>Instagram account</span><select className="input" value={instagramAccount} disabled={!!busy} onChange={(event) => setInstagramAccount(event.target.value)}><option value="">Default ({instagramChannels.find((channel) => channel.isDefault)?.displayName || 'first connected'})</option>{instagramChannels.map((channel) => <option key={channel.accountId} value={channel.accountId}>{channel.displayName}</option>)}</select></label>}
           {selected.includes('youtube') && asset?.mimeType.startsWith('video/') && <div className="youtube-format">
             <label className="field"><span>YouTube format</span><select className="input" value={youtubeFormat} disabled={!!busy} onChange={(event) => setYoutubeFormat(event.target.value as 'video' | 'short')}><option value="video">Video</option><option value="short">Short</option></select></label>
             <p className="muted">{videoMetadata ? `${videoMetadata.width} × ${videoMetadata.height} · ${videoMetadata.duration.toFixed(1)} seconds` : 'Waiting for readable video dimensions and duration.'}</p>

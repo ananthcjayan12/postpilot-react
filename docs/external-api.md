@@ -52,6 +52,12 @@ curl -fsS "$BASE/api/media/uploads/$UPLOAD_ID/complete" -H "Authorization: Beare
 
 For files larger than one part, repeat the signed URL and PUT steps for each range and include every part in the final manifest. R2 CORS is configured for the studio origin; server-side HTTP clients do not depend on browser CORS.
 
+## Instagram channels (several Instagram accounts)
+
+One workspace can publish to several Instagram Professional accounts, for example one per clinic or client. The main **Connect Instagram** account is the default. Add more in **Accounts → Instagram channels → Add Instagram account**; Instagram asks you to sign in, so sign in as the other account there. Each account must be a Business/Creator account, and while the Meta app is in Development mode it must also be added as an Instagram tester in the app's roles and accept the invite.
+
+`GET /api/channels` lists them: `{"instagram":[{"accountId":"1784…","username":"clinic_handle","displayName":"@clinic_handle","isDefault":false}]}`. A post chooses its account with `instagramAccount`: the account ID, `@username`, or the profile URL. Posts without it use the default account. An unknown account is rejected with `400` before anything is created. Responses include `instagramAccount: {"id","username"}` when a channel was chosen.
+
 ## Create, schedule, publish, and inspect posts
 
 `POST /api/posts` accepts:
@@ -68,7 +74,8 @@ For files larger than one part, repeat the signed URL and PUT steps for each ran
   "youtubeFormat": "video",
   "thumbnailMediaId": null,
   "thumbnailText": "Optional cover headline",
-  "thumbnailIdeas": "Optional art direction"
+  "thumbnailIdeas": "Optional art direction",
+  "instagramAccount": "@clinic_handle"
 }
 ```
 

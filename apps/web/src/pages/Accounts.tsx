@@ -4,6 +4,7 @@ import {
   Facebook,
   Instagram,
   Link2,
+  Plus,
   RefreshCw,
   ShieldCheck,
   Unplug,
@@ -53,6 +54,7 @@ export function Accounts() {
   const params = new URLSearchParams(location.search);
   const oauthError = params.get('error');
   const connected = params.get('connected');
+  const addedChannel = params.get('channel');
 
   const refresh = () => void api.accounts().then(setState);
   useEffect(refresh, [location.search]);
@@ -66,6 +68,17 @@ export function Accounts() {
       setBusy('');
     }
   };
+
+  const disconnectChannel = async (accountId: string) => {
+    setBusy(`instagram:${accountId}`);
+    try {
+      await api.disconnectInstagramChannel(accountId);
+      refresh();
+    } finally {
+      setBusy('');
+    }
+  };
+  const extraChannels = (state?.instagramChannels || []).filter((channel) => !channel.isDefault);
 
   return (
     <>
@@ -86,7 +99,7 @@ export function Accounts() {
       {oauthError && <div className="alert danger">{oauthError}</div>}
       {connected && (
         <div className="alert success">
-          <CheckCircle2 size={17} /> {connected === 'instagram' ? 'Instagram' : connected === 'facebook' ? 'Facebook' : 'YouTube'} connected successfully. Credentials are encrypted server-side.
+          <CheckCircle2 size={17} /> {addedChannel ? `Instagram channel @${addedChannel}` : connected === 'instagram' ? 'Instagram' : connected === 'facebook' ? 'Facebook' : 'YouTube'} connected successfully. Credentials are encrypted server-side.
         </div>
       )}
 
@@ -165,6 +178,52 @@ export function Accounts() {
           );
         })}
       </div>
+
+      <section className="panel readiness-panel">
+        <div className="section-title">
+          <div>
+            <h2>Instagram channels</h2>
+            <p>
+              Publish to more than one Instagram account (for example one per clinic). Sign in to
+              the other Instagram account when Instagram asks. Posts and API calls choose a channel
+              with <code>instagramAccount</code>; without one they use the default account above.
+            </p>
+          </div>
+          <a
+            className={`btn secondary ${state?.readiness.instagramConfigured ? '' : 'disabled'}`}
+            href="/api/oauth/instagram/start?add=1"
+          >
+            <Plus size={16} /> Add Instagram account
+          </a>
+        </div>
+        <div className="readiness-list">
+          {extraChannels.length === 0 && (
+            <div className="readiness-item">
+              <span className="readiness-icon"><Instagram /></span>
+              <div>
+                <strong>No extra channels yet</strong>
+                <span>Only the default Instagram account is connected.</span>
+              </div>
+            </div>
+          )}
+          {extraChannels.map((channel) => (
+            <div className="readiness-item" key={channel.accountId}>
+              <span className="readiness-icon ok"><Instagram /></span>
+              <div>
+                <strong>{channel.displayName}</strong>
+                <span>ID {channel.accountId}{channel.connectedAt ? ` · connected ${new Date(channel.connectedAt).toLocaleDateString()}` : ''}</span>
+              </div>
+              <button
+                className="btn danger-outline"
+                disabled={!!busy}
+                onClick={() => void disconnectChannel(channel.accountId)}
+              >
+                <Unplug size={16} /> Remove
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
 
       <section className="panel readiness-panel">
         <div className="section-title">
