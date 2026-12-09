@@ -51,6 +51,8 @@ connect.get('/app', async (c) => {
   if (!session)
     return c.html(page('Sign in', `<h1>Connect ${escape(q.name)}</h1><p>Sign in to PostPilot first, then allow ${escape(q.name)} to schedule posts.</p>
 <a class="btn" href="/api/auth/google/start?${new URLSearchParams({ next: here })}">Sign in with Google</a>`));
+  // The Allow form posts back here and is checked by its Origin; with no-referrer the browser would send Origin: null.
+  c.header('Referrer-Policy', 'same-origin');
   return c.html(page('Allow app', `<h1>Allow ${escape(q.name)}?</h1>
 <p><strong>${escape(q.name)}</strong> at <strong>${escape(redirect.origin)}</strong> will be able to upload media and schedule or publish posts to your connected accounts as <strong>${escape(session.email)}</strong>. You can revoke it any time in Settings → External API access.</p>
 <form method="post" action="/api/connect/app">

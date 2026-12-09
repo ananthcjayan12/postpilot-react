@@ -23,7 +23,8 @@ app.use(
 app.use('*', async (c, next) => {
   await next();
   c.header('X-Content-Type-Options', 'nosniff');
-  c.header('Referrer-Policy', 'no-referrer');
+  // A page may relax this (the Allow form needs its Origin sent: no-referrer makes browsers send Origin: null).
+  if (!c.res.headers.has('Referrer-Policy')) c.header('Referrer-Policy', 'no-referrer');
   if (c.req.path.startsWith('/api/')) c.header('Cache-Control', 'no-store');
 });
 app.get('/health', (c) => c.json({ ok: true, service: 'postpilot-worker' }));

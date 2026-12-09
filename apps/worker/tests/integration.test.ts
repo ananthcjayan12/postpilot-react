@@ -915,7 +915,10 @@ describe('connecting from another app', () => {
   it('pairs an app with one Allow click and a one-time code', async () => {
     const signedOut = await raw(`/api/connect/app?${pair}`);
     expect(await signedOut.text()).toContain('Sign in with Google');
-    const allow = await (await raw(`/api/connect/app?${pair}`, { headers: { Cookie: `pp_session=${token}` } })).text();
+    const allowPage = await raw(`/api/connect/app?${pair}`, { headers: { Cookie: `pp_session=${token}` } });
+    // no-referrer would make the browser post the form with Origin: null, which the check below refuses.
+    expect(allowPage.headers.get('Referrer-Policy')).toBe('same-origin');
+    const allow = await allowPage.text();
     expect(allow).toContain('Allow PractiReel?');
     expect(allow).toContain('https://reels.example');
     const form = new URLSearchParams({ name: 'PractiReel', redirect_uri: 'https://reels.example/api/postpilot/paired', state: 'state-123456', csrf });
