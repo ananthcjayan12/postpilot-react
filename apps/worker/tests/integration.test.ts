@@ -19,6 +19,8 @@ const token = 'test-owner-session',
   csrf = 'test-csrf';
 const user = 'owner-sub';
 let pending: { url: string; method: string; result: unknown; status: number }[] = [];
+/** Provider requests the code made, with their bodies, for tests that check what was sent. */
+let sent: { url: string; method: string; headers: Record<string, string>; body: unknown }[] = [];
 function mockProvider(url: string, result: unknown, method = 'GET', status = 200) {
   pending.push({ url, result, method, status });
 }
@@ -54,9 +56,11 @@ beforeEach(async () => {
     .bind(await hash(token), user, csrf, Date.now() + 3600000)
     .run();
   pending = [];
+  sent = [];
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init: any) => {
     const url = typeof input === 'string' ? input : input.url || String(input);
     const method = init?.method || 'GET';
+    sent.push({ url, method, headers: { ...(init?.headers ?? {}) }, body: init?.body });
     const i = pending.findIndex((x) => x.url === url && x.method === method);
     if (i < 0) throw new Error(`Unexpected provider request: ${new URL(url).origin} ${method}`);
     const [match] = pending.splice(i, 1);
@@ -887,6 +891,61 @@ describe('Instagram channels', () => {
     expect(unknown.status).toBe(400);
     expect((await unknown.json() as any).error).toContain('@someone_else is not connected');
     expect((await call('/api/posts', 'POST', { ...input, platforms: ['facebook'], instagramAccount: '222' })).status).toBe(400);
+  });
+  it('stores the trial reel choice, keeps it on edits that omit it, and clears it with null', async () => {
+    await connectDefault('drpoojasatheesh', '111');
+    const { media } = await seed('instagram');
+    const input = { title: 'Reel', mediaId: media.id, platforms: ['instagram'], action: 'draft', instagramAccount: '@drpoojasatheesh' };
+    const created = await call('/api/posts', 'POST', { ...input, instagramTrial: 'performance' });
+    expect(created.status).toBe(201);
+    const post = await created.json() as any;
+    expect(post.instagramTrial).toBe('performance');
+    const kept = await (await call(`/api/posts/${post.id}`, 'PUT', input)).json() as any;
+    expect(kept.instagramTrial).toBe('performance');
+    const manual = await (await call(`/api/posts/${post.id}`, 'PUT', { ...input, instagramTrial: 'manual' })).json() as any;
+    expect(manual.instagramTrial).toBe('manual');
+    const cleared = await (await call(`/api/posts/${post.id}`, 'PUT', { ...input, instagramTrial: null })).json() as any;
+    expect(cleared.instagramTrial).toBeNull();
+    expect((await (await call('/api/posts', 'POST', input)).json() as any).instagramTrial).toBeNull();
+    const wrong = await call('/api/posts', 'POST', { ...input, instagramAccount: undefined, platforms: ['instagram', 'facebook'], instagramTrial: 'manual' });
+    expect(wrong.status).toBe(400);
+    expect((await call('/api/posts', 'POST', { ...input, instagramTrial: 'everyone' })).status).toBe(400);
+    await e.DB.prepare('UPDATE media SET mime=? WHERE id=?').bind('image/jpeg', media.id).run();
+    const image = await call('/api/posts', 'POST', { ...input, instagramTrial: 'manual' });
+    expect(image.status).toBe(400);
+    expect((await image.json() as any).error).toContain('Only a reel');
+  });
+  it('creates a trial reel container with trial_params and without share_to_feed', async () => {
+    await connectDefault('drpoojasatheesh', '111');
+    const publicEnv = { ...e, APP_ORIGIN: 'https://postpilot.example' } as Env;
+    for (const [trial, strategy] of [['manual', 'MANUAL'], ['performance', 'SS_PERFORMANCE']] as const) {
+      const { post, media } = await seed('instagram');
+      await e.DB.prepare('UPDATE posts SET instagram_trial=? WHERE id=?').bind(trial, post.id).run();
+      const current = (await e.DB.prepare('SELECT * FROM posts WHERE id=?').bind(post.id).first<PostRow>())!;
+      mockProvider('https://graph.instagram.com/v25.0/111/media', { id: `container-${trial}` }, 'POST');
+      sent = [];
+      await createInstagram(publicEnv, current, media);
+      const request = sent.find((r) => r.url.endsWith('/111/media'))!;
+      expect(request.headers['Content-Type']).toBe('application/json');
+      const body = JSON.parse(String(request.body));
+      expect(body.media_type).toBe('REELS');
+      expect(body.trial_params).toEqual({ graduation_strategy: strategy });
+      expect(body.share_to_feed).toBeUndefined();
+      expect(body.video_url).toContain('https://postpilot.example/');
+    }
+  });
+  it('creates a normal reel container shared to the feed, with no trial_params', async () => {
+    await connectDefault('drpoojasatheesh', '111');
+    const { post, media } = await seed('instagram');
+    const current = (await e.DB.prepare('SELECT * FROM posts WHERE id=?').bind(post.id).first<PostRow>())!;
+    mockProvider('https://graph.instagram.com/v25.0/111/media', { id: 'container-normal' }, 'POST');
+    sent = [];
+    await createInstagram({ ...e, APP_ORIGIN: 'https://postpilot.example' } as Env, current, media);
+    const body = sent.find((r) => r.url.endsWith('/111/media'))!.body as URLSearchParams;
+    expect(body).toBeInstanceOf(URLSearchParams);
+    expect(body.get('media_type')).toBe('REELS');
+    expect(body.get('share_to_feed')).toBe('true');
+    expect(body.get('trial_params')).toBeNull();
   });
   it('publishes with the channel token and account, not the default', async () => {
     await connectDefault('drpoojasatheesh', '111');

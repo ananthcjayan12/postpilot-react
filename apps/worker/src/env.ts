@@ -44,6 +44,8 @@ export type PostRow = {
   thumbnail_ideas?: string;
   instagram_account?: string | null;
   instagram_username?: string | null;
+  /** 'manual' | 'performance': publish the reel as an Instagram trial reel. */
+  instagram_trial?: string | null;
 };
 export type MediaRow = {
   id: string;

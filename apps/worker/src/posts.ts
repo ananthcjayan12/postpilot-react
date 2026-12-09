@@ -34,6 +34,17 @@ async function validatePostMedia(env: Env, user: string, v: { mediaId: string; c
   }
   return media;
 }
+/**
+ * The trial-reel choice to store: only for an Instagram reel (one video, Instagram only). Omitted on an edit keeps
+ * what the post had, so older clients do not clear it; null clears it.
+ */
+function postTrial(v: { instagramTrial?: 'manual' | 'performance' | null; platforms: string[]; carouselMediaIds: string[] }, media: { mime: string }, previous: string | null) {
+  const trial = v.instagramTrial === undefined ? previous : v.instagramTrial;
+  if (!trial) return null;
+  if (!v.platforms.includes('instagram') || v.platforms.length !== 1) throw new AppError('A trial reel posts to Instagram only.');
+  if (v.carouselMediaIds.length || !media.mime.startsWith('video/')) throw new AppError('Only a reel (a video) can be an Instagram trial reel.');
+  return trial;
+}
 /** The Instagram channel a post input names, checked against the connected accounts. */
 async function postChannel(env: Env, user: string, v: { instagramAccount?: string | null; platforms: string[] }) {
   if (!v.instagramAccount) return null;
@@ -78,6 +89,7 @@ export async function postJson(env: Env, p: PostRow, suppliedTargets?: Target[])
     instagramAccount: p.instagram_account
       ? { id: p.instagram_account, username: p.instagram_username || undefined }
       : undefined,
+    instagramTrial: p.instagram_trial === 'manual' || p.instagram_trial === 'performance' ? p.instagram_trial : null,
     targetStatuses: Object.fromEntries(targets.map((t) => [t.platform, t.status])),
   };
 }
@@ -100,8 +112,9 @@ api.get('/posts', async (c) => {
 api.post('/posts', async (c) => {
   const v = postInput.parse(await c.req.json()),
     user = c.get('user').id;
-  await validatePostMedia(c.env, user, v);
+  const media = await validatePostMedia(c.env, user, v);
   const channel = await postChannel(c.env, user, v);
+  const trial = postTrial(v, media, null);
   if (v.thumbnailMediaId) {
     const thumbnail = await c.env.DB.prepare("SELECT id,mime,size FROM media WHERE id=? AND user_id=? AND mime LIKE 'image/%'").bind(v.thumbnailMediaId, user).first<{id: string; mime: string; size: number}>();
     if (!thumbnail) throw new AppError('Select a valid thumbnail image.');
@@ -114,7 +127,7 @@ api.post('/posts', async (c) => {
     status = v.action === 'draft' ? 'draft' : v.action === 'schedule' ? 'scheduled' : 'publishing';
   const statements = [
     c.env.DB.prepare(
-      'INSERT INTO posts(id,user_id,media_id,title,caption,status,scheduled_for,created_at,updated_at,attempts,hashtags,thumbnail_media_id,thumbnail_text,thumbnail_ideas,carousel_media_ids,instagram_account,instagram_username) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      'INSERT INTO posts(id,user_id,media_id,title,caption,status,scheduled_for,created_at,updated_at,attempts,hashtags,thumbnail_media_id,thumbnail_text,thumbnail_ideas,carousel_media_ids,instagram_account,instagram_username,instagram_trial) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     ).bind(
       id,
       user,
@@ -133,6 +146,7 @@ api.post('/posts', async (c) => {
       JSON.stringify(v.carouselMediaIds),
       channel?.accountId ?? null,
       channel?.username ?? null,
+      trial,
     ),
     ...v.platforms.map((p) =>
       c.env.DB.prepare('INSERT INTO targets(post_id,platform,data) VALUES(?,?,?)').bind(
@@ -177,8 +191,9 @@ api.put('/posts/:id', async (c) => {
     .bind(id)
     .first();
   if (active) throw new AppError('This project is currently publishing and cannot be edited.', 409);
-  await validatePostMedia(c.env, user, v);
+  const media = await validatePostMedia(c.env, user, v);
   const channel = await postChannel(c.env, user, v);
+  const trial = postTrial(v, media, post.instagram_trial ?? null);
   if (v.thumbnailMediaId) {
     const thumbnail = await c.env.DB.prepare("SELECT id,mime,size FROM media WHERE id=? AND user_id=? AND mime LIKE 'image/%'").bind(v.thumbnailMediaId, user).first<{id: string; mime: string; size: number}>();
     if (!thumbnail) throw new AppError('Select a valid thumbnail image.');
@@ -189,7 +204,7 @@ api.put('/posts/:id', async (c) => {
   const time = now();
   await c.env.DB.batch([
     c.env.DB.prepare(
-      'UPDATE posts SET media_id=?,title=?,caption=?,status=?,scheduled_for=?,updated_at=?,last_error=NULL,hashtags=?,thumbnail_media_id=?,thumbnail_text=?,thumbnail_ideas=?,carousel_media_ids=?,instagram_account=?,instagram_username=? WHERE id=? AND user_id=?',
+      'UPDATE posts SET media_id=?,title=?,caption=?,status=?,scheduled_for=?,updated_at=?,last_error=NULL,hashtags=?,thumbnail_media_id=?,thumbnail_text=?,thumbnail_ideas=?,carousel_media_ids=?,instagram_account=?,instagram_username=?,instagram_trial=? WHERE id=? AND user_id=?',
     ).bind(
       v.mediaId,
       v.title,
@@ -204,6 +219,7 @@ api.put('/posts/:id', async (c) => {
       JSON.stringify(v.carouselMediaIds),
       channel?.accountId ?? null,
       channel?.username ?? null,
+      trial,
       id,
       user,
     ),

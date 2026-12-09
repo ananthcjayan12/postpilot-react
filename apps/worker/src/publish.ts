@@ -259,6 +259,10 @@ export async function youtubeChunk(env: Env, post: PostRow, media: MediaRow) {
   if (!result.id) throw new ReviewError('YouTube result is missing an ID.');
   return finish(result.id);
 }
+/** posts.instagram_trial → Instagram's trial_params.graduation_strategy (undefined: a normal reel). */
+export function instagramTrialStrategy(trial: string | null | undefined) {
+  return trial === 'manual' ? 'MANUAL' : trial === 'performance' ? 'SS_PERFORMANCE' : undefined;
+}
 export async function createInstagram(env: Env, post: PostRow, media: MediaRow) {
   const t = await target(env, post.id, 'instagram');
   if (t.value.container || t.status === 'success') return;
@@ -288,19 +292,32 @@ export async function createInstagram(env: Env, post: PostRow, media: MediaRow) 
     return;
   }
   // Container creation itself does not publish. An orphan can expire safely.
-  const body = new URLSearchParams({
-    caption: `${post.caption}${post.hashtags ? `\n\n${post.hashtags}` : ''}`.slice(0, 2200),
-    ...(media.mime.startsWith('video/')
-      ? { media_type: 'REELS', video_url: await delivery(env, media.id), share_to_feed: 'true', ...(post.thumbnail_media_id ? { cover_url: await delivery(env, post.thumbnail_media_id) } : {}) }
-      : { image_url: await delivery(env, media.id) }),
-  });
-  const result = await checked(
-    await fetch(instagramGraph(env, `${grant.userId}/media`), {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${grant.accessToken}` },
-      body,
-    }),
-  );
+  const caption = `${post.caption}${post.hashtags ? `\n\n${post.hashtags}` : ''}`.slice(0, 2200);
+  const trial = instagramTrialStrategy(post.instagram_trial);
+  if (trial && !media.mime.startsWith('video/')) throw new NonRetryableError('Only a reel (a video) can be an Instagram trial reel.');
+  // A trial reel is shown to non-followers first, so it is not shared to the feed. Sent as JSON with a nested
+  // trial_params object, exactly as Meta's content-publishing guide shows it.
+  const request: RequestInit = trial
+    ? {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${grant.accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          caption, media_type: 'REELS', video_url: await delivery(env, media.id),
+          ...(post.thumbnail_media_id ? { cover_url: await delivery(env, post.thumbnail_media_id) } : {}),
+          trial_params: { graduation_strategy: trial },
+        }),
+      }
+    : {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${grant.accessToken}` },
+        body: new URLSearchParams({
+          caption,
+          ...(media.mime.startsWith('video/')
+            ? { media_type: 'REELS', video_url: await delivery(env, media.id), share_to_feed: 'true', ...(post.thumbnail_media_id ? { cover_url: await delivery(env, post.thumbnail_media_id) } : {}) }
+            : { image_url: await delivery(env, media.id) }),
+        }),
+      };
+  const result = await checked(await fetch(instagramGraph(env, `${grant.userId}/media`), request));
   if (!result.id) throw new NonRetryableError('Instagram returned no container ID.');
   await save(env, post.id, 'instagram', 'processing', { container: result.id });
 }

@@ -14,6 +14,8 @@ export function shortsEligibility(metadata?: VideoMetadata): string | null {
   if (metadata.duration > 180) return 'Shorts must be 3 minutes or less. Trim the video before uploading as a Short.';
   return null;
 }
+export const instagramTrialSchema = z.enum(['manual', 'performance']);
+export type InstagramTrial = z.infer<typeof instagramTrialSchema>;
 export const postInput = z.object({
   title: z.string().trim().min(1).max(100),
   caption: z.string().max(5000).default(''),
@@ -34,6 +36,11 @@ export const postInput = z.object({
   thumbnailIdeas: z.string().max(1000).optional(),
   /** Instagram account to publish to: its Instagram user ID, @username or profile URL. Omit for the default account. */
   instagramAccount: z.string().trim().max(300).nullable().optional(),
+  /**
+   * Post an Instagram reel as a trial reel (shown to non-followers first). 'manual': the owner shares it to followers
+   * from the Instagram app; 'performance': Instagram shares it when it does well. null or omitted: a normal reel.
+   */
+  instagramTrial: instagramTrialSchema.nullable().optional(),
 });
 export const thumbnailPeopleOptions = {
   auto: 'Automatic', indian: 'Indian', western: 'Western', african: 'African', chinese: 'Chinese',
