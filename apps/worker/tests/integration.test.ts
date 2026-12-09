@@ -12,6 +12,7 @@ import { uploadVideo } from '../src/gemini';
 import { hash, seal, unseal, signMedia, validMediaSignature, now, saveCredential } from '../src/lib';
 import { ownerAllowed } from '../src/auth';
 import { dispatch } from '../src/posts';
+import { syncInstagramStats, nextFetchAt, REEL_METRICS, CORE_METRICS, ACCOUNT_METRICS } from '../src/stats';
 import { confirmedOffset, youtubeChunk, publishFacebook, publishInstagram, createInstagram, isSubrequestLimit, YOUTUBE_CHUNK_BYTES } from '../src/publish';
 import type { Env, PostRow, MediaRow } from '../src/env';
 const e = env as unknown as Env & { TEST_MIGRATIONS: any };
@@ -29,6 +30,10 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   for (const table of [
+    'ig_media',
+    'ig_media_snapshots',
+    'ig_account_days',
+    'ig_stats_state',
     'companion_jobs',
     'companion_pairs',
     'companion_devices',
@@ -960,6 +965,60 @@ describe('Instagram channels', () => {
     await e.DB.prepare("DELETE FROM credentials WHERE provider='instagram:222'").run();
     await e.DB.prepare("UPDATE targets SET data='{}' WHERE post_id=?").bind(post.id).run();
     await expect(createInstagram({ ...e, APP_ORIGIN: 'https://postpilot.example' } as Env, current, media)).rejects.toThrow('no longer connected');
+  });
+  describe('stats', () => {
+    const at = Date.parse('2026-12-09T12:00:00Z');
+    const graph = (path: string, params: Record<string, string>) => `https://graph.instagram.com/v25.0/${path}?${new URLSearchParams(params)}`;
+    const listUrl = graph('111/media', { fields: 'id,media_type,permalink,shortcode,thumbnail_url,timestamp,like_count,comments_count', limit: '50' });
+    const start = Date.parse('2026-12-07T00:00:00Z') / 1000;
+    const accountUrl = (metrics: string[]) => graph('111/insights', { metric: metrics.join(','), metric_type: 'total_value', period: 'day', since: String(start), until: String(start + 86400) });
+    it('lists posts, reads each post and the account, keeps a history, and waits until the next read is due', async () => {
+      await connectDefault('drpoojasatheesh', '111');
+      mockProvider(listUrl, { data: [
+        { id: 'm1', media_type: 'VIDEO', permalink: 'https://www.instagram.com/reel/abc/', timestamp: '2026-12-08T10:00:00+0000', like_count: 5, comments_count: 1 },
+        { id: 'm2', media_type: 'IMAGE', permalink: 'https://www.instagram.com/p/def/', timestamp: '2026-10-01T10:00:00+0000', like_count: 2, comments_count: 0 },
+      ] });
+      mockProvider(graph('111', { fields: 'followers_count,media_count' }), { followers_count: 1200, media_count: 40 });
+      mockProvider(accountUrl(ACCOUNT_METRICS), { data: [{ name: 'views', total_value: { value: 5000 } }, { name: 'reach', total_value: { value: 3000 } }] });
+      // One reel metric is refused: the reel is read again with the core metrics.
+      mockProvider(graph('m1/insights', { metric: REEL_METRICS.join(',') }), { error: { message: '(#100) metric is not supported', code: 100 } }, 'GET', 400);
+      mockProvider(graph('m1/insights', { metric: CORE_METRICS.join(',') }), { data: [{ name: 'views', period: 'lifetime', values: [{ value: 900 }] }, { name: 'shares', values: [{ value: 12 }] }] });
+      mockProvider(graph('m2/insights', { metric: CORE_METRICS.join(',') }), { data: [{ name: 'views', values: [{ value: 300 }] }] });
+      const summary = await syncInstagramStats(e, { budget: 10, at });
+      expect(summary).toMatchObject({ listed: 2, refreshed: 2, failed: 0, errors: [] });
+      const stats = await (await call('/api/instagram/stats?account=@drpoojasatheesh')).json() as any;
+      expect(stats.account).toEqual({ id: '111', username: 'drpoojasatheesh' });
+      expect(stats.media.map((m: any) => m.id)).toEqual(['m1', 'm2']);
+      expect(stats.media[0]).toMatchObject({ mediaType: 'VIDEO', likeCount: 5, metrics: { views: 900, shares: 12 } });
+      expect(stats.media[0].history).toEqual([expect.objectContaining({ ageHours: 26, metrics: { views: 900, shares: 12 } })]);
+      expect(stats.days).toEqual(expect.arrayContaining([
+        expect.objectContaining({ day: '2026-12-09', followers: 1200, mediaCount: 40 }),
+        expect.objectContaining({ day: '2026-12-07', metrics: { views: 5000, reach: 3000 } }),
+      ]));
+      // Nothing is due yet, so a second pass makes no Instagram requests (an unexpected one would throw).
+      expect(await syncInstagramStats(e, { budget: 10, at: at + 60000 })).toMatchObject({ calls: 0 });
+      const row: any = await e.DB.prepare("SELECT next_fetch_at FROM ig_media WHERE media_id='m1'").first();
+      expect(row.next_fetch_at).toBe(at + 6 * 3600000);
+    });
+    it('reads new posts often and old posts rarely', () => {
+      const day = 86400000;
+      expect(nextFetchAt(new Date(at - day).toISOString(), at)).toBe(at + 6 * 3600000);
+      expect(nextFetchAt(new Date(at - 5 * day).toISOString(), at)).toBe(at + day);
+      expect(nextFetchAt(new Date(at - 20 * day).toISOString(), at)).toBe(at + 3 * day);
+      expect(nextFetchAt(new Date(at - 200 * day).toISOString(), at)).toBe(at + 30 * day);
+    });
+    it('asks for the stats permission and says to reconnect when Instagram refuses it', async () => {
+      await connectDefault('drpoojasatheesh', '111');
+      const startLogin = await oauthFetch('/api/oauth/instagram/start', '');
+      expect(new URL(startLogin.headers.get('Location')!).searchParams.get('scope')).toContain('instagram_business_manage_insights');
+      mockProvider(listUrl, { error: { message: 'Application does not have permission for this action', code: 10 } }, 'GET', 403);
+      const summary = await syncInstagramStats(e, { budget: 10, at });
+      expect(summary.errors[0]).toContain('Reconnect @drpoojasatheesh');
+      const stats = await (await call('/api/instagram/stats')).json() as any;
+      expect(stats.state.error).toContain('Reconnect @drpoojasatheesh');
+      // It waits before trying again, instead of asking Instagram every 5 minutes.
+      expect(await syncInstagramStats(e, { budget: 10, at: at + 60000 })).toMatchObject({ calls: 0 });
+    });
   });
 });
 describe('connecting from another app', () => {

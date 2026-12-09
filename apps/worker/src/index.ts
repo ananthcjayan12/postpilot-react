@@ -11,6 +11,7 @@ import { api, dispatch } from './posts';
 import { companion, expireJobs } from './companion';
 import { gemini } from './gemini';
 import { connect, cleanupConnect } from './connect';
+import { instagramStats, syncInstagramStats } from './stats';
 export { PublishPost } from './publish';
 export const app = new Hono<AppEnv>();
 app.use(
@@ -35,6 +36,7 @@ app.route('/api/connect', connect);
 app.route('/api/media', media);
 app.route('/api/ai', gemini);
 app.route('/api/companion', companion);
+app.route('/api/instagram', instagramStats);
 app.route('/api', api);
 app.on(['GET', 'HEAD'], '/media-files/:id', requireSession, (c) =>
   mediaResponse(c.req.raw, c.env, c.req.param('id')!, c.get('user').id),
@@ -52,7 +54,10 @@ app.onError((error, c) => {
 });
 export default {
   fetch: app.fetch,
-  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext) {
+  async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) {
+    // Instagram stats every 5 minutes, a few reads at a time, apart from publishing so it can never hold it up.
+    if (new Date(event.scheduledTime).getUTCMinutes() % 5 === 2)
+      ctx.waitUntil(syncInstagramStats(env, { budget: 8 }).catch((error) => console.error('Instagram stats sync failed', error instanceof Error ? error.message : error)));
     ctx.waitUntil(
       (async () => {
         await dispatch(env);

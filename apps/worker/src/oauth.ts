@@ -40,7 +40,8 @@ const googleScopes = [
 
 const facebookScopes = ['pages_show_list', 'pages_read_engagement', 'pages_manage_posts'];
 
-const instagramScopes = ['instagram_business_basic', 'instagram_business_content_publish'];
+// manage_insights: read post and account stats (stats.ts).
+const instagramScopes = ['instagram_business_basic', 'instagram_business_content_publish', 'instagram_business_manage_insights'];
 
 function facebookClientId(env: Env) {
   return env.FACEBOOK_APP_ID || env.META_APP_ID || '';
