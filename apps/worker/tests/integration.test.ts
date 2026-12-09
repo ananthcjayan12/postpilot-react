@@ -1018,6 +1018,13 @@ describe('Instagram channels', () => {
       expect(stats.state.error).toContain('Reconnect @drpoojasatheesh');
       // It waits before trying again, instead of asking Instagram every 5 minutes.
       expect(await syncInstagramStats(e, { budget: 10, at: at + 60000 })).toMatchObject({ calls: 0 });
+      // Connecting the account again lifts the wait at once.
+      await e.DB.prepare("UPDATE accounts SET data=json_set(data,'$.connectedAt',?) WHERE platform='instagram'").bind(new Date(at + 120000).toISOString()).run();
+      mockProvider(listUrl, { data: [] });
+      mockProvider(graph('111', { fields: 'followers_count,media_count' }), { followers_count: 1201, media_count: 40 });
+      mockProvider(accountUrl(ACCOUNT_METRICS), { data: [{ name: 'views', total_value: { value: 10 } }] });
+      expect(await syncInstagramStats(e, { budget: 10, at: at + 180000 })).toMatchObject({ calls: 3, errors: [] });
+      expect((await (await call('/api/instagram/stats')).json() as any).state.error).toBeNull();
     });
   });
 });

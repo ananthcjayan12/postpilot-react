@@ -101,7 +101,9 @@ export async function syncInstagramStats(env: Env, options: SyncOptions): Promis
     const accountId = channel.accountId;
     const state = await env.DB.prepare('SELECT * FROM ig_stats_state WHERE user_id=? AND account_id=?').bind(user, accountId)
       .first<{ listed_at: number; day_done: string | null; retry_at: number }>();
-    if (!options.force && state && state.retry_at > at) { blocked.add(key({ user, accountId })); continue; }
+    // After a refused permission it waits, unless the account was connected again since then.
+    const reconnected = Date.parse(channel.connectedAt || '') > (state?.retry_at ?? 0) - AUTH_RETRY;
+    if (!options.force && state && state.retry_at > at && !reconnected) { blocked.add(key({ user, accountId })); continue; }
     const token = await tokenFor(user, accountId);
     if (!token) { blocked.add(key({ user, accountId })); await setState(user, accountId, { error: reconnectMessage(channel), retry_at: at + AUTH_RETRY }); continue; }
     if (left() <= 0) break;
