@@ -41,6 +41,10 @@ export const postInput = z.object({
    * from the Instagram app; 'performance': Instagram shares it when it does well. null or omitted: a normal reel.
    */
   instagramTrial: instagramTrialSchema.nullable().optional(),
+  /** YouTube channel to publish to: its channel ID (UC…) or @handle. Omit for the default channel. */
+  youtubeChannel: z.string().trim().max(300).nullable().optional(),
+  /** Who can watch the YouTube video. Omitted: public. */
+  youtubePrivacy: z.enum(['public', 'unlisted', 'private']).optional(),
 });
 export const thumbnailPeopleOptions = {
   auto: 'Automatic', indian: 'Indian', western: 'Western', african: 'African', chinese: 'Chinese',

@@ -3,13 +3,15 @@ import type { AppEnv, Env } from './env';
 import { requireSession, startState, consumeState } from './auth';
 import { getCookie } from 'hono/cookie';
 import { AppError, providerJson, getCredential, saveCredential, now, seal } from './lib';
-import { channelProvider } from './channels';
+import { channelProvider, youtubeProvider } from './channels';
 
 export const oauth = new Hono<AppEnv>();
 // The Instagram callback of an extra channel may come from a connect link (no PostPilot session):
 // the state cookie plus the single-use stored state bind it to the owner who made the link.
 oauth.use('*', async (c, next) => {
   if (c.req.method === 'GET' && c.req.path.endsWith('/instagram/callback') && getCookie(c, 'pp_state_instagram-channel'))
+    return next();
+  if (c.req.method === 'GET' && c.req.path.endsWith('/google/callback') && getCookie(c, 'pp_state_youtube-channel'))
     return next();
   return requireSession(c, next);
 });
@@ -23,6 +25,22 @@ export function instagramAuthorizeUrl(env: Env, state: string, forceReauth: bool
     scope: instagramScopes.join(','),
     state,
     ...(forceReauth ? { force_reauth: 'true' } : {}),
+  })}`;
+}
+
+/**
+ * Google consent URL for YouTube. select_account lets the person pick another Google account or brand channel, and
+ * consent makes Google send a refresh token every time.
+ */
+export function googleAuthorizeUrl(env: Env, state: string, selectAccount: boolean) {
+  return `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({
+    client_id: env.GOOGLE_CLIENT_ID,
+    redirect_uri: `${env.APP_ORIGIN}/api/oauth/google/callback`,
+    response_type: 'code',
+    scope: googleScopes.join(' '),
+    access_type: 'offline',
+    prompt: selectAccount ? 'consent select_account' : 'consent',
+    state,
   })}`;
 }
 
@@ -78,8 +96,9 @@ export async function account(env: Env, user: string, platform: string, data: un
     .run();
 }
 
-export async function googleToken(env: Env, user: string): Promise<string> {
-  const old = await getCredential(env, user, 'google');
+/** provider: 'google' for the default YouTube channel, 'google:<channel id>' for an extra channel. */
+export async function googleToken(env: Env, user: string, provider = 'google'): Promise<string> {
+  const old = await getCredential(env, user, provider);
   if (!old) throw new AppError('Connect YouTube first.');
   if (old.value.expiryDate > Date.now() + 60000 && old.value.accessToken) return old.value.accessToken;
   if (!old.value.refreshToken) throw new AppError('Reconnect YouTube to renew authorization.');
@@ -100,10 +119,10 @@ export async function googleToken(env: Env, user: string): Promise<string> {
   const result = await env.DB.prepare(
     'UPDATE credentials SET envelope=?,version=version+1 WHERE user_id=? AND provider=? AND version=?',
   )
-    .bind(await seal(env, value, `${user}:google`), user, 'google', old.version)
+    .bind(await seal(env, value, `${user}:${provider}`), user, provider, old.version)
     .run();
   if (!result.meta.changes) {
-    const current = await getCredential(env, user, 'google');
+    const current = await getCredential(env, user, provider);
     if (!current) throw new AppError('YouTube was disconnected.');
     return current.value.accessToken;
   }
@@ -151,21 +170,14 @@ oauth.get('/:provider/start', async (c) => {
   if (!requiredCredentials(c.env, p)) throw new AppError('Provider credentials are not configured.', 503);
 
   // ?add=1 connects another Instagram account as an extra channel instead of replacing the default.
-  const addChannel = p === 'instagram' && c.req.query('add') === '1';
-  const { state } = await startState(c, addChannel ? 'instagram-channel' : p, c.get('user').id);
+  // ?add=1 on google connects another YouTube channel the same way.
+  const addChannel = (p === 'instagram' || p === 'google') && c.req.query('add') === '1';
+  const { state } = await startState(c, addChannel ? (p === 'google' ? 'youtube-channel' : 'instagram-channel') : p, c.get('user').id);
   const redirect_uri = `${c.env.APP_ORIGIN}/api/oauth/${p}/callback`;
   let url: string;
 
   if (p === 'google') {
-    url = `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({
-      client_id: c.env.GOOGLE_CLIENT_ID,
-      redirect_uri,
-      response_type: 'code',
-      scope: googleScopes.join(' '),
-      access_type: 'offline',
-      prompt: 'consent',
-      state,
-    })}`;
+    url = googleAuthorizeUrl(c.env, state, addChannel);
   } else if (p === 'facebook') {
     url = `https://www.facebook.com/${c.env.META_GRAPH_VERSION}/dialog/oauth?${new URLSearchParams({
       client_id: facebookClientId(c.env),
@@ -187,8 +199,9 @@ oauth.get('/:provider/callback', async (c) => {
   let returnTo: string | null = null;
   try {
     if (!['google', 'facebook', 'instagram'].includes(p)) throw new AppError('Unknown provider.');
-    const addChannel = p === 'instagram' && !!getCookie(c, 'pp_state_instagram-channel') && getCookie(c, 'pp_state_instagram-channel') === c.req.query('state');
-    const state = await consumeState(c, addChannel ? 'instagram-channel' : p);
+    const channelKind = p === 'google' ? 'youtube-channel' : 'instagram-channel';
+    const addChannel = (p === 'instagram' || p === 'google') && !!getCookie(c, `pp_state_${channelKind}`) && getCookie(c, `pp_state_${channelKind}`) === c.req.query('state');
+    const state = await consumeState(c, addChannel ? channelKind : p);
     returnTo = state.return_to;
     // An extra channel belongs to the owner who started it (possibly through a connect link).
     const user = addChannel ? state.user_id! : c.get('user').id;
@@ -213,20 +226,27 @@ oauth.get('/:provider/callback', async (c) => {
         { headers: { Authorization: `Bearer ${t.access_token}` } },
       );
       const ch = channel.items?.[0];
-      if (!ch) throw new AppError('No YouTube channel was returned for this account.');
-      const old = await getCredential(c.env, user, p);
-      await saveCredential(c.env, user, p, {
+      if (!ch) throw new AppError('This Google account has no YouTube channel. Create the channel on YouTube first, then connect again.');
+      const provider = addChannel ? youtubeProvider(ch.id) : 'google';
+      const old = await getCredential(c.env, user, provider);
+      await saveCredential(c.env, user, provider, {
         accessToken: t.access_token,
         refreshToken: t.refresh_token || old?.value.refreshToken,
         expiryDate: Date.now() + t.expires_in * 1000,
       });
-      await account(c.env, user, 'youtube', {
+      await account(c.env, user, addChannel ? `youtube:${ch.id}` : 'youtube', {
         platform: 'youtube',
         connected: true,
         accountId: ch.id,
-        displayName: ch.snippet.title,
+        displayName: ch.snippet?.title || 'YouTube',
+        handle: ch.snippet?.customUrl || undefined,
+        thumbnailUrl: ch.snippet?.thumbnails?.default?.url || undefined,
+        detail: addChannel ? 'Extra YouTube channel' : undefined,
         connectedAt: now(),
       });
+      if (addChannel && returnTo)
+        return c.redirect(backTo(returnTo, { youtube: 'connected', channel: ch.id, title: String(ch.snippet?.title || 'YouTube').slice(0, 100) }));
+      if (addChannel) return c.redirect(`${c.env.APP_ORIGIN}/accounts?connected=youtube&channel=${encodeURIComponent(ch.id)}`);
     } else if (p === 'facebook') {
       const clientId = facebookClientId(c.env);
       const clientSecret = facebookClientSecret(c.env);
@@ -352,7 +372,7 @@ oauth.get('/:provider/callback', async (c) => {
     return c.redirect(`${c.env.APP_ORIGIN}/accounts?connected=${p === 'google' ? 'youtube' : p}`);
   } catch (error) {
     const message = error instanceof AppError ? error.message : 'Could not connect provider. Try again.';
-    if (returnTo) return c.redirect(backTo(returnTo, { instagram: 'error', message }));
+    if (returnTo) return c.redirect(backTo(returnTo, { [p === 'google' ? 'youtube' : 'instagram']: 'error', message }));
     return c.redirect(`${c.env.APP_ORIGIN}/accounts?error=${encodeURIComponent(message)}`);
   }
 });
@@ -366,6 +386,18 @@ oauth.post('/instagram/channels/:accountId/disconnect', async (c) => {
   await c.env.DB.batch([
     c.env.DB.prepare('DELETE FROM credentials WHERE user_id=? AND provider=?').bind(user, provider),
     c.env.DB.prepare('DELETE FROM accounts WHERE user_id=? AND platform=?').bind(user, provider),
+  ]);
+  return c.json({ ok: true });
+});
+
+// Remove one extra YouTube channel (the default channel uses /google/disconnect).
+oauth.post('/youtube/channels/:channelId/disconnect', async (c) => {
+  const user = c.get('user').id;
+  const channelId = c.req.param('channelId');
+  if (!/^[A-Za-z0-9_-]{10,40}$/.test(channelId)) throw new AppError('Unknown YouTube channel.', 404);
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM credentials WHERE user_id=? AND provider=?').bind(user, youtubeProvider(channelId)),
+    c.env.DB.prepare('DELETE FROM accounts WHERE user_id=? AND platform=?').bind(user, `youtube:${channelId}`),
   ]);
   return c.json({ ok: true });
 });

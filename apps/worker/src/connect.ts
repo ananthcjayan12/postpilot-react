@@ -3,7 +3,7 @@ import { z } from 'zod';
 import type { AppEnv, Env } from './env';
 import { optionalSession, requireSessionOrApiKey, startState } from './auth';
 import { AppError, hash, now, random } from './lib';
-import { instagramAuthorizeUrl } from './oauth';
+import { googleAuthorizeUrl, instagramAuthorizeUrl } from './oauth';
 
 /**
  * Connecting from another app (e.g. PractiReel) so nobody has to open PostPilot:
@@ -110,6 +110,29 @@ connect.get('/instagram/:token', async (c) => {
     return c.html(page('Link expired', '<h1>This link has expired</h1><p>Go back to the app and tap Connect Instagram again.</p>'), 410);
   const { state } = await startState(c, 'instagram-channel', link.user_id, link.return_to);
   return c.redirect(instagramAuthorizeUrl(c.env, state, true));
+});
+
+// ---- YouTube connect links: same as Instagram. Opening the link runs Google sign-in (pick the account or brand
+// channel), the channel is added as an extra YouTube channel, and the person goes back to returnTo with
+// ?youtube=connected&channel=<id>&title=… (or ?youtube=error&message=…).
+connect.post('/youtube', requireSessionOrApiKey, async (c) => {
+  if (!c.env.GOOGLE_CLIENT_ID || !c.env.GOOGLE_CLIENT_SECRET) throw new AppError('YouTube is not configured in PostPilot.', 503);
+  const { returnTo } = z.object({ returnTo: z.string().min(1).max(1000) }).parse(await c.req.json());
+  appUrl(returnTo);
+  const token = random();
+  await c.env.DB.prepare('INSERT INTO connect_links(token_hash,user_id,kind,return_to,expires_at) VALUES(?,?,?,?,?)')
+    .bind(await hash(token), c.get('user').id, 'youtube', returnTo, Date.now() + LINK_TTL_MS)
+    .run();
+  return c.json({ url: `${c.env.APP_ORIGIN}/api/connect/youtube/${token}`, expiresAt: new Date(Date.now() + LINK_TTL_MS).toISOString() }, 201);
+});
+connect.get('/youtube/:token', async (c) => {
+  const link = await c.env.DB.prepare("DELETE FROM connect_links WHERE token_hash=? AND kind='youtube' AND expires_at>? RETURNING user_id,return_to")
+    .bind(await hash(c.req.param('token')), Date.now())
+    .first<{ user_id: string; return_to: string }>();
+  if (!link)
+    return c.html(page('Link expired', '<h1>This link has expired</h1><p>Go back to the app and tap Connect YouTube again.</p>'), 410);
+  const { state } = await startState(c, 'youtube-channel', link.user_id, link.return_to);
+  return c.redirect(googleAuthorizeUrl(c.env, state, true));
 });
 
 export async function cleanupConnect(env: Env) {

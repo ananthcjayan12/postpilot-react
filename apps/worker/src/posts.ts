@@ -4,7 +4,8 @@ import { postInput, settingsInput, defaultSettings, shortsEligibility, thumbnail
 import type { AppEnv, Env, PostRow, Target } from './env';
 import { AppError, getCredential, now, saveCredential } from './lib';
 import { requireSessionOrApiKey } from './auth';
-import { listInstagramChannels, resolveInstagramChannel } from './channels';
+import { listInstagramChannels, listYouTubeChannels, resolveInstagramChannel, resolveYouTubeChannel } from './channels';
+import { youtubeQuota } from './youtube';
 export const api = new Hono<AppEnv>();
 api.use('*', requireSessionOrApiKey);
 api.get('/posts/:id', async (c) => {
@@ -44,6 +45,12 @@ function postTrial(v: { instagramTrial?: 'manual' | 'performance' | null; platfo
   if (!v.platforms.includes('instagram') || v.platforms.length !== 1) throw new AppError('A trial reel posts to Instagram only.');
   if (v.carouselMediaIds.length || !media.mime.startsWith('video/')) throw new AppError('Only a reel (a video) can be an Instagram trial reel.');
   return trial;
+}
+/** The YouTube channel a post input names, checked against the connected channels. */
+async function postYouTubeChannel(env: Env, user: string, v: { youtubeChannel?: string | null; platforms: string[] }) {
+  if (!v.youtubeChannel) return null;
+  if (!v.platforms.includes('youtube')) throw new AppError('youtubeChannel needs the youtube platform.');
+  return resolveYouTubeChannel(env, user, v.youtubeChannel);
 }
 /** The Instagram channel a post input names, checked against the connected accounts. */
 async function postChannel(env: Env, user: string, v: { instagramAccount?: string | null; platforms: string[] }) {
@@ -90,6 +97,8 @@ export async function postJson(env: Env, p: PostRow, suppliedTargets?: Target[])
       ? { id: p.instagram_account, username: p.instagram_username || undefined }
       : undefined,
     instagramTrial: p.instagram_trial === 'manual' || p.instagram_trial === 'performance' ? p.instagram_trial : null,
+    youtubeChannel: p.youtube_channel ? { id: p.youtube_channel } : undefined,
+    youtubePrivacy: p.youtube_privacy || 'public',
     targetStatuses: Object.fromEntries(targets.map((t) => [t.platform, t.status])),
   };
 }
@@ -114,6 +123,7 @@ api.post('/posts', async (c) => {
     user = c.get('user').id;
   const media = await validatePostMedia(c.env, user, v);
   const channel = await postChannel(c.env, user, v);
+  const ytChannel = await postYouTubeChannel(c.env, user, v);
   const trial = postTrial(v, media, null);
   if (v.thumbnailMediaId) {
     const thumbnail = await c.env.DB.prepare("SELECT id,mime,size FROM media WHERE id=? AND user_id=? AND mime LIKE 'image/%'").bind(v.thumbnailMediaId, user).first<{id: string; mime: string; size: number}>();
@@ -127,7 +137,7 @@ api.post('/posts', async (c) => {
     status = v.action === 'draft' ? 'draft' : v.action === 'schedule' ? 'scheduled' : 'publishing';
   const statements = [
     c.env.DB.prepare(
-      'INSERT INTO posts(id,user_id,media_id,title,caption,status,scheduled_for,created_at,updated_at,attempts,hashtags,thumbnail_media_id,thumbnail_text,thumbnail_ideas,carousel_media_ids,instagram_account,instagram_username,instagram_trial) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      'INSERT INTO posts(id,user_id,media_id,title,caption,status,scheduled_for,created_at,updated_at,attempts,hashtags,thumbnail_media_id,thumbnail_text,thumbnail_ideas,carousel_media_ids,instagram_account,instagram_username,instagram_trial,youtube_channel,youtube_privacy) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     ).bind(
       id,
       user,
@@ -147,6 +157,8 @@ api.post('/posts', async (c) => {
       channel?.accountId ?? null,
       channel?.username ?? null,
       trial,
+      ytChannel?.channelId ?? null,
+      v.platforms.includes('youtube') ? v.youtubePrivacy ?? null : null,
     ),
     ...v.platforms.map((p) =>
       c.env.DB.prepare('INSERT INTO targets(post_id,platform,data) VALUES(?,?,?)').bind(
@@ -193,6 +205,7 @@ api.put('/posts/:id', async (c) => {
   if (active) throw new AppError('This project is currently publishing and cannot be edited.', 409);
   const media = await validatePostMedia(c.env, user, v);
   const channel = await postChannel(c.env, user, v);
+  const ytChannel = await postYouTubeChannel(c.env, user, v);
   const trial = postTrial(v, media, post.instagram_trial ?? null);
   if (v.thumbnailMediaId) {
     const thumbnail = await c.env.DB.prepare("SELECT id,mime,size FROM media WHERE id=? AND user_id=? AND mime LIKE 'image/%'").bind(v.thumbnailMediaId, user).first<{id: string; mime: string; size: number}>();
@@ -204,7 +217,7 @@ api.put('/posts/:id', async (c) => {
   const time = now();
   await c.env.DB.batch([
     c.env.DB.prepare(
-      'UPDATE posts SET media_id=?,title=?,caption=?,status=?,scheduled_for=?,updated_at=?,last_error=NULL,hashtags=?,thumbnail_media_id=?,thumbnail_text=?,thumbnail_ideas=?,carousel_media_ids=?,instagram_account=?,instagram_username=?,instagram_trial=? WHERE id=? AND user_id=?',
+      'UPDATE posts SET media_id=?,title=?,caption=?,status=?,scheduled_for=?,updated_at=?,last_error=NULL,hashtags=?,thumbnail_media_id=?,thumbnail_text=?,thumbnail_ideas=?,carousel_media_ids=?,instagram_account=?,instagram_username=?,instagram_trial=?,youtube_channel=?,youtube_privacy=? WHERE id=? AND user_id=?',
     ).bind(
       v.mediaId,
       v.title,
@@ -220,6 +233,8 @@ api.put('/posts/:id', async (c) => {
       channel?.accountId ?? null,
       channel?.username ?? null,
       trial,
+      ytChannel?.channelId ?? null,
+      v.platforms.includes('youtube') ? v.youtubePrivacy ?? post.youtube_privacy ?? null : null,
       id,
       user,
     ),
@@ -327,13 +342,13 @@ api.post('/posts/:id/targets/:platform/resolve', async (c) => {
 api.delete('/posts/:id/targets/:platform', async (c) => {
   const id = c.req.param('id'), platform = c.req.param('platform'), user = c.get('user').id;
   if (!['youtube', 'instagram', 'facebook'].includes(platform)) throw new AppError('Unknown provider.', 404);
-  const target = await c.env.DB.prepare('SELECT t.*,p.instagram_account FROM targets t JOIN posts p ON p.id=t.post_id WHERE t.post_id=? AND t.platform=? AND p.user_id=?')
-    .bind(id, platform, user).first<Target & { instagram_account: string | null }>();
+  const target = await c.env.DB.prepare('SELECT t.*,p.instagram_account,p.youtube_channel FROM targets t JOIN posts p ON p.id=t.post_id WHERE t.post_id=? AND t.platform=? AND p.user_id=?')
+    .bind(id, platform, user).first<Target & { instagram_account: string | null; youtube_channel: string | null }>();
   if (!target) throw new AppError('Provider result not found.', 404);
   const data = JSON.parse(target.data || '{}');
   if (!data.id) throw new AppError('This provider has no published item to delete.', 409);
   const { deletePublishedTarget } = await import('./publish');
-  await deletePublishedTarget(c.env, user, platform, data.id, target.instagram_account);
+  await deletePublishedTarget(c.env, user, platform, data.id, target.instagram_account, target.youtube_channel);
   await c.env.DB.prepare("UPDATE targets SET status='deleted',error=NULL,data=? WHERE post_id=? AND platform=?")
     .bind(JSON.stringify({ ...data, deletedAt: now() }), id, platform).run();
   await c.env.DB.prepare("UPDATE posts SET status=CASE WHEN EXISTS(SELECT 1 FROM targets WHERE post_id=? AND status='success') THEN 'partial' ELSE 'failed' END,updated_at=? WHERE id=?")
@@ -376,6 +391,7 @@ api.get('/accounts', async (c) => {
   return c.json({
     accounts,
     instagramChannels: await listInstagramChannels(c.env, user),
+    youtubeChannels: await listYouTubeChannels(c.env, user),
     readiness: {
       googleConfigured: !!(c.env.GOOGLE_CLIENT_ID && c.env.GOOGLE_CLIENT_SECRET),
       facebookConfigured: !!(
@@ -390,7 +406,9 @@ api.get('/accounts', async (c) => {
 });
 // Instagram accounts this workspace can publish to (default first). Name one in a post's instagramAccount.
 api.get('/channels', async (c) => {
-  return c.json({ instagram: await listInstagramChannels(c.env, c.get('user').id) });
+  const user = c.get('user').id;
+  const [instagram, youtube] = await Promise.all([listInstagramChannels(c.env, user), listYouTubeChannels(c.env, user)]);
+  return c.json({ instagram, youtube, youtubeQuota: await youtubeQuota(c.env) });
 });
 api.get('/analytics', async (c) => {
   const user = c.get('user').id;

@@ -58,6 +58,16 @@ One workspace can publish to several Instagram Professional accounts, for exampl
 
 `GET /api/channels` lists them: `{"instagram":[{"accountId":"1784…","username":"clinic_handle","displayName":"@clinic_handle","isDefault":false}]}`. A post chooses its account with `instagramAccount`: the account ID, `@username`, or the profile URL. Posts without it use the default account. An unknown account is rejected with `400` before anything is created. Responses include `instagramAccount: {"id","username"}` when a channel was chosen.
 
+## YouTube channels (several YouTube channels)
+
+Like Instagram, one workspace can publish to several YouTube channels. The main **Connect YouTube** channel is the default; more are added with a connect link (below) or `GET /api/oauth/google/start?add=1` from the studio. `GET /api/channels` lists them under `youtube: [{"channelId":"UC…","title":"…","handle":"@…","isDefault":false}]` together with `youtubeQuota`. A post chooses its channel with `youtubeChannel` (channel ID or @handle) and who can watch with `youtubePrivacy` (`public`, default, `unlisted` or `private`).
+
+`POST /api/connect/youtube` with `{"returnTo":"https://your.app/back"}` returns a 30-minute single-use link. Opening it runs Google sign-in (with an account/brand-channel picker); the channel becomes an extra channel and the person is sent back with `?youtube=connected&channel=UC…&title=…` (or `?youtube=error&message=…`). `POST /api/oauth/youtube/channels/{channelId}/disconnect` removes an extra channel.
+
+**Daily quota.** The YouTube Data API quota belongs to the Google project (shared by every channel) and resets at midnight Pacific time. An upload costs 1,600 units (a custom thumbnail 50 more, a stats read 1). PostPilot counts what it spends: `GET /api/youtube/quota` returns `usedUnits`, `dailyUnits` (10,000 unless set with `PUT /api/youtube/quota {"dailyUnits":N}`), `uploadsLeft` and `resetsAt`. When an upload would go over the limit, or Google answers `quotaExceeded`, the post is not failed: it goes back to `scheduled` for 5 minutes after the reset, with `lastError` starting `YouTube daily upload limit reached`.
+
+**Stats.** `GET /api/youtube/stats?channel=UC…&videos=id1,id2` returns the channel's subscribers and total views, its subscribers a week ago, one row per day (`days`, recorded once a day by the cron), and each video's views, likes and comments. Numbers are read from YouTube at most every 30 minutes.
+
 ## Create, schedule, publish, and inspect posts
 
 `POST /api/posts` accepts:
@@ -111,7 +121,7 @@ Scheduling uses minute-level dispatch and is subject to provider processing and 
 | Method | Path | Purpose |
 |---|---|
 | GET | `/health` | Worker health; no auth |
-| GET | `/api/accounts` | Connected YouTube/Instagram/Facebook accounts and readiness |
+| GET | `/api/accounts` | Connected YouTube/Instagram/Facebook accounts and readiness (plus `instagramChannels`, `youtubeChannels`) |
 | GET | `/api/analytics` | Workspace publishing counts and recent activity, not provider views/likes |
 | GET, PUT | `/api/settings` | Workspace preferences and AI routing |
 | POST | `/api/ai/suggest` | Video title/description suggestions; body `{"mediaId":"uuid","youtubeFormat":"video"}` |

@@ -13,6 +13,7 @@ import { hash, seal, unseal, signMedia, validMediaSignature, now, saveCredential
 import { ownerAllowed } from '../src/auth';
 import { dispatch } from '../src/posts';
 import { syncInstagramStats, nextFetchAt, REEL_METRICS, CORE_METRICS, ACCOUNT_METRICS } from '../src/stats';
+import { nextQuotaReset, pacificDay, QUOTA_WAIT, spendYouTubeUnits } from '../src/youtube';
 import { confirmedOffset, youtubeChunk, publishFacebook, publishInstagram, createInstagram, isSubrequestLimit, YOUTUBE_CHUNK_BYTES } from '../src/publish';
 import type { Env, PostRow, MediaRow } from '../src/env';
 const e = env as unknown as Env & { TEST_MIGRATIONS: any };
@@ -30,6 +31,10 @@ beforeAll(async () => {
 });
 beforeEach(async () => {
   for (const table of [
+    'youtube_usage',
+    'app_config',
+    'yt_stats',
+    'yt_channel_days',
     'ig_media',
     'ig_media_snapshots',
     'ig_account_days',
@@ -1104,5 +1109,124 @@ describe('connecting from another app', () => {
   });
   it('the default Instagram callback still needs a session', async () => {
     expect((await raw('/api/oauth/instagram/callback?code=x&state=y')).status).toBe(401);
+  });
+});
+
+describe('YouTube channels and quota', () => {
+  const ytEnv = { ...e, GOOGLE_CLIENT_ID: 'g-client', GOOGLE_CLIENT_SECRET: 'g-secret' } as Env;
+  async function raw(path: string, init: RequestInit = {}, env: Env = ytEnv) {
+    const ctx = createExecutionContext();
+    const response = await app.fetch(new Request(`${e.APP_ORIGIN}${path}`, { redirect: 'manual', ...init }), env, ctx);
+    await waitOnExecutionContext(ctx);
+    return response;
+  }
+  async function connectYouTube(channelId: string, title: string, extra = true) {
+    await e.DB.prepare('INSERT INTO accounts(user_id,platform,data) VALUES(?,?,?)')
+      .bind(user, extra ? `youtube:${channelId}` : 'youtube', JSON.stringify({ platform: 'youtube', connected: true, accountId: channelId, displayName: title, handle: `@${title.toLowerCase()}` }))
+      .run();
+    await saveCredential(e, user, extra ? `google:${channelId}` : 'google', { accessToken: `token-${channelId}`, refreshToken: 'r', expiryDate: Date.now() + 3600000 });
+  }
+  it('works out the Pacific quota day and the next reset', () => {
+    // 10 Dec 2026 06:00 UTC is still 9 Dec in California; the reset is 10 Dec 08:00 UTC (PST).
+    expect(pacificDay(Date.UTC(2026, 11, 10, 6))).toBe('2026-12-09');
+    expect(new Date(nextQuotaReset(Date.UTC(2026, 11, 10, 6))).toISOString()).toBe('2026-12-10T08:00:00.000Z');
+    // Summer (PDT): midnight is 07:00 UTC.
+    expect(new Date(nextQuotaReset(Date.UTC(2026, 6, 1, 12))).toISOString()).toBe('2026-07-02T07:00:00.000Z');
+  });
+  it('a connect link adds a clinic YouTube channel without a PostPilot login', async () => {
+    const { token: key } = await (await call('/api/keys', 'POST', { name: 'PractiReel' })).json() as { token: string };
+    const link = await raw('/api/connect/youtube', { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ returnTo: 'https://reels.example/api/youtube/connected?s=abc' }) });
+    expect(link.status).toBe(201);
+    const path = new URL((await link.json() as { url: string }).url).pathname;
+    const open = await raw(path);
+    const authorize = new URL(open.headers.get('Location')!);
+    expect(authorize.origin).toBe('https://accounts.google.com');
+    expect(authorize.searchParams.get('prompt')).toBe('consent select_account');
+    expect(authorize.searchParams.get('scope')).toContain('youtube.upload');
+    const state = authorize.searchParams.get('state')!;
+    expect((await raw(path)).status).toBe(410);
+    mockProvider('https://oauth2.googleapis.com/token', { access_token: 'yt-access', refresh_token: 'yt-refresh', expires_in: 3600 }, 'POST');
+    mockProvider('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', { items: [{ id: 'UCclinic1234567890', snippet: { title: 'Smile Craft', customUrl: '@smilecraft' } }] });
+    const done = await raw(`/api/oauth/google/callback?code=abc&state=${encodeURIComponent(state)}`, { headers: { Cookie: `pp_state_youtube-channel=${state}` } });
+    expect(done.headers.get('Location')).toBe('https://reels.example/api/youtube/connected?s=abc&youtube=connected&channel=UCclinic1234567890&title=Smile+Craft');
+    const channels = await (await call('/api/channels')).json() as any;
+    expect(channels.youtube.map((ch: any) => [ch.channelId, ch.title, ch.handle, ch.isDefault])).toEqual([['UCclinic1234567890', 'Smile Craft', '@smilecraft', false]]);
+    expect(channels.youtubeQuota.uploadsLeft).toBe(6);
+    expect((await call('/api/oauth/youtube/channels/UCclinic1234567890/disconnect', 'POST')).status).toBe(200);
+    expect((await (await call('/api/channels')).json() as any).youtube).toHaveLength(0);
+  });
+  it('a cancelled Google sign-in goes back to the app with a YouTube error', async () => {
+    const { token: key } = await (await call('/api/keys', 'POST', { name: 'PractiReel' })).json() as { token: string };
+    const { url } = await (await raw('/api/connect/youtube', { method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ returnTo: 'https://reels.example/back' }) })).json() as { url: string };
+    const state = new URL((await raw(new URL(url).pathname)).headers.get('Location')!).searchParams.get('state')!;
+    const denied = await raw(`/api/oauth/google/callback?error=access_denied&state=${encodeURIComponent(state)}`, { headers: { Cookie: `pp_state_youtube-channel=${state}` } });
+    expect(new URL(denied.headers.get('Location')!).searchParams.get('youtube')).toBe('error');
+  });
+  it('posts name their YouTube channel and privacy, and upload with that channel token', async () => {
+    await connectYouTube('UCdefault123456789', 'Main', false);
+    await connectYouTube('UCclinic1234567890', 'Clinic');
+    const { media } = await seed('youtube');
+    const created = await call('/api/posts', 'POST', { title: 'Short', caption: 'About crowns #Shorts', mediaId: media.id, platforms: ['youtube'], action: 'draft', youtubeFormat: 'short', videoMetadata: { width: 1080, height: 1920, duration: 40 }, youtubeChannel: '@clinic', youtubePrivacy: 'unlisted' });
+    expect(created.status).toBe(201);
+    const json = await created.json() as any;
+    expect(json.youtubeChannel).toEqual({ id: 'UCclinic1234567890' });
+    expect(json.youtubePrivacy).toBe('unlisted');
+    expect((await call('/api/posts', 'POST', { title: 'x', mediaId: media.id, platforms: ['youtube'], action: 'draft', youtubeChannel: 'UCunknown000000000' })).status).toBe(400);
+    const post = (await e.DB.prepare('SELECT * FROM posts WHERE id=?').bind(json.id).first<PostRow>())!;
+    mockProvider('https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status', {}, 'POST');
+    // The session response has no Location in the mock, so the upload stops there; what was sent is what matters.
+    await expect(youtubeChunk(e, post, media)).rejects.toThrow();
+    const start = sent.find((r) => r.url.includes('uploadType=resumable'))!;
+    expect(start.headers.Authorization).toBe('Bearer token-UCclinic1234567890');
+    expect(JSON.parse(String(start.body)).status.privacyStatus).toBe('unlisted');
+  });
+  it('waits for the daily limit instead of starting an upload it cannot pay for', async () => {
+    await connectYouTube('UCdefault123456789', 'Main', false);
+    const { post, media } = await seed('youtube');
+    await spendYouTubeUnits(e, 9000);
+    await expect(youtubeChunk(e, post, media)).rejects.toThrow(QUOTA_WAIT);
+    expect((await (await call('/api/youtube/quota')).json() as any).uploadsLeft).toBe(0);
+    // A bigger project quota (set by the app) lets it go ahead.
+    expect((await call('/api/youtube/quota', 'PUT', { dailyUnits: 1_000_000 })).status).toBe(200);
+    expect((await (await call('/api/youtube/quota')).json() as any).uploadsLeft).toBe(619);
+  });
+  it('treats Google quotaExceeded as a wait and counts the day as full', async () => {
+    await connectYouTube('UCdefault123456789', 'Main', false);
+    const { post, media } = await seed('youtube');
+    mockProvider('https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status', { error: { errors: [{ reason: 'quotaExceeded' }], message: 'quota' } }, 'POST', 403);
+    await expect(youtubeChunk(e, post, media)).rejects.toThrow(QUOTA_WAIT);
+    expect((await (await call('/api/youtube/quota')).json() as any).usedUnits).toBe(10000);
+  });
+  it('a workflow that meets the daily limit puts the post back as scheduled for after the reset', async () => {
+    await connectYouTube('UCdefault123456789', 'Main', false);
+    const { post } = await seed('youtube');
+    await spendYouTubeUnits(e, 10000);
+    const runId = crypto.randomUUID();
+    await e.DB.prepare('INSERT INTO runs(id,post_id,created_at) VALUES(?,?,?)').bind(runId, post.id, now()).run();
+    const inspect = await introspectWorkflowInstance(e.PUBLISH, runId);
+    try {
+      await inspect.modify(async (m) => { await m.disableSleeps(); });
+      await e.PUBLISH.create({ id: runId, params: { runId } });
+      await inspect.waitForStatus('complete');
+      const row = (await e.DB.prepare('SELECT status,scheduled_for,last_error FROM posts WHERE id=?').bind(post.id).first<any>());
+      expect(row.status).toBe('scheduled');
+      expect(Date.parse(row.scheduled_for)).toBeGreaterThan(Date.now());
+      expect(row.last_error).toContain(QUOTA_WAIT);
+      expect((await e.DB.prepare("SELECT status FROM targets WHERE post_id=?").bind(post.id).first<any>()).status).toBe('pending');
+    } finally {
+      await inspect.dispose();
+    }
+  }, 20000);
+  it('reads channel and video stats once and serves them from the cache', async () => {
+    await connectYouTube('UCclinic1234567890', 'Clinic');
+    mockProvider('https://www.googleapis.com/youtube/v3/channels?part=statistics&id=UCclinic1234567890', { items: [{ statistics: { subscriberCount: '312', viewCount: '9000', videoCount: '12' } }] });
+    mockProvider('https://www.googleapis.com/youtube/v3/videos?part=statistics%2Cstatus&id=vid1234567%2Cgone123456', { items: [{ id: 'vid1234567', statistics: { viewCount: '2100', likeCount: '63', commentCount: '9' }, status: { privacyStatus: 'public' } }] });
+    const first = await (await call('/api/youtube/stats?channel=UCclinic1234567890&videos=vid1234567,gone123456')).json() as any;
+    expect(first.channel.subscribers).toBe(312);
+    expect(first.videos.vid1234567).toMatchObject({ views: 2100, likes: 63, comments: 9 });
+    expect(first.videos.gone123456).toMatchObject({ missing: true });
+    const again = await (await call('/api/youtube/stats?channel=@clinic&videos=vid1234567')).json() as any;
+    expect(again.videos.vid1234567.views).toBe(2100);
+    expect((await (await call('/api/youtube/quota')).json() as any).usedUnits).toBe(2);
   });
 });

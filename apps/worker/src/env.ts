@@ -22,6 +22,8 @@ export interface Env {
   R2_SECRET_ACCESS_KEY: string;
   R2_ACCOUNT_ID: string;
   R2_BUCKET_NAME: string;
+  /** The Google project's YouTube Data API units per day (default 10000); app_config 'youtubeDailyUnits' overrides it. */
+  YOUTUBE_DAILY_UNITS?: string;
 }
 export type Variables = { user: { id: string; email: string; name: string }; csrf: string };
 export type AppEnv = { Bindings: Env; Variables: Variables };
@@ -46,6 +48,10 @@ export type PostRow = {
   instagram_username?: string | null;
   /** 'manual' | 'performance': publish the reel as an Instagram trial reel. */
   instagram_trial?: string | null;
+  /** YouTube channel ID to publish to; NULL: the default channel. */
+  youtube_channel?: string | null;
+  /** 'public' | 'unlisted' | 'private'; NULL: public. */
+  youtube_privacy?: string | null;
 };
 export type MediaRow = {
   id: string;

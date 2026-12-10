@@ -3,7 +3,8 @@ import { NonRetryableError } from 'cloudflare:workflows';
 import type { Env, PostRow, MediaRow, Target } from './env';
 import { now, getCredential, signMedia, seal, unseal, AppError } from './lib';
 import { googleToken, facebookGraph, instagramGraph, instagramToken } from './oauth';
-import { instagramProviderFor } from './channels';
+import { instagramProviderFor, youtubeProviderFor } from './channels';
+import { isQuotaWait, markQuotaExhausted, nextQuotaReset, quotaWaitMessage, spendYouTubeUnits, THUMBNAIL_UNITS, UPLOAD_UNITS, youtubeQuota } from './youtube';
 const retry = {
   retries: {
     limit: 4,
@@ -123,11 +124,17 @@ async function delivery(env: Env, id: string) {
   const expires = Date.now() + 2 * 86400000;
   return `${env.APP_ORIGIN}/media-delivery/${id}?${new URLSearchParams({ expires: String(expires), signature: await signMedia(env, id, expires) })}`;
 }
-export async function deletePublishedTarget(env: Env, user: string, platform: string, remoteId: string, instagramAccount?: string | null) {
+/** The token for a post's YouTube channel (posts.youtube_channel; empty = the default channel). */
+async function youtubeTokenFor(env: Env, user: string, channelId?: string | null) {
+  const provider = await youtubeProviderFor(env, user, channelId);
+  if (!provider) throw new NonRetryableError('That YouTube channel is no longer connected. Connect it again.');
+  return googleToken(env, user, provider);
+}
+export async function deletePublishedTarget(env: Env, user: string, platform: string, remoteId: string, instagramAccount?: string | null, youtubeChannel?: string | null) {
   let response: Response;
   if (platform === 'youtube') {
     response = await fetch(`https://www.googleapis.com/youtube/v3/videos?${new URLSearchParams({ id: remoteId })}`, {
-      method: 'DELETE', headers: { Authorization: `Bearer ${await googleToken(env, user)}` },
+      method: 'DELETE', headers: { Authorization: `Bearer ${await youtubeTokenFor(env, user, youtubeChannel)}` },
     });
   } else if (platform === 'facebook') {
     const grant = await facebookToken(env, user);
@@ -146,7 +153,7 @@ export async function youtubeChunk(env: Env, post: PostRow, media: MediaRow) {
   let t = await target(env, post.id, 'youtube');
   if (t.status === 'success') return true;
   if (!media.mime.startsWith('video/')) throw new NonRetryableError('YouTube requires a video.');
-  const token = await googleToken(env, post.user_id);
+  const token = await youtubeTokenFor(env, post.user_id, post.youtube_channel);
   const headers = { Authorization: `Bearer ${token}` };
   const finish = async (id: string) => {
     if (!post.thumbnail_media_id) {
@@ -167,6 +174,7 @@ export async function youtubeChunk(env: Env, post: PostRow, media: MediaRow) {
       headers: { ...headers, 'Content-Type': thumbnail.mime, 'Content-Length': String(thumbnail.size) },
       body: await object.arrayBuffer(),
     }));
+    await spendYouTubeUnits(env, THUMBNAIL_UNITS);
     await save(env, post.id, 'youtube', 'success', { youtubeFormat: t.value.youtubeFormat || 'video', id, url: t.value.youtubeFormat === 'short' ? `https://www.youtube.com/shorts/${id}` : `https://www.youtube.com/watch?v=${id}` });
     return true;
   };
@@ -175,6 +183,9 @@ export async function youtubeChunk(env: Env, post: PostRow, media: MediaRow) {
   if (t.value.session) {
     session = await unseal<string>(env, t.value.session, `${post.id}:youtube-session`);
   } else {
+    // The project's daily quota is shared by every channel: wait for the reset rather than fail.
+    const quota = await youtubeQuota(env);
+    if (quota.usedUnits + UPLOAD_UNITS > quota.dailyUnits) throw new NonRetryableError(quotaWaitMessage());
     // Starting a session does not publish a video. An orphaned empty session is safe.
     const response = await fetch(
       'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
@@ -192,11 +203,19 @@ export async function youtubeChunk(env: Env, post: PostRow, media: MediaRow) {
             description: post.caption,
             categoryId: '22',
           },
-          status: { privacyStatus: 'public', selfDeclaredMadeForKids: false },
+          status: { privacyStatus: ['unlisted', 'private'].includes(post.youtube_privacy || '') ? post.youtube_privacy : 'public', selfDeclaredMadeForKids: false },
         }),
       },
     );
+    if (response.status === 403) {
+      const reason = await providerReason(response.clone());
+      if (/quotaExceeded|dailyLimitExceeded|uploadLimitExceeded/i.test(reason)) {
+        await markQuotaExhausted(env);
+        throw new NonRetryableError(quotaWaitMessage());
+      }
+    }
     if (!response.ok) await checked(response);
+    await spendYouTubeUnits(env, UPLOAD_UNITS);
     session = response.headers.get('Location') || '';
     const url = new URL(session);
     if (
@@ -429,6 +448,8 @@ export class PublishPost extends WorkflowEntrypoint<Env, { runId: string }> {
       ).results.map((t) => t.platform);
       return { post, media, platforms };
     });
+    // Set when the YouTube upload waits for the daily quota: the post goes back to "scheduled" for after the reset.
+    let deferred = false;
     for (const platform of context.platforms) {
       const skip = await step.do(`${platform} check completion`, async () => {
         const t = await target(this.env, context.post.id, platform);
@@ -499,6 +520,19 @@ export class PublishPost extends WorkflowEntrypoint<Env, { runId: string }> {
           }
         }
       } catch (error) {
+        if (platform === 'youtube' && isQuotaWait(error)) {
+          await step.do('youtube wait for daily quota', async () => {
+            const at = new Date(nextQuotaReset() + 5 * 60_000).toISOString();
+            const message = quotaWaitMessage();
+            await this.env.DB.batch([
+              this.env.DB.prepare("UPDATE targets SET status='pending',error=? WHERE post_id=? AND platform='youtube'").bind(message, context.post.id),
+              this.env.DB.prepare("UPDATE posts SET status='scheduled',scheduled_for=?,last_error=?,updated_at=? WHERE id=?").bind(at, message, now(), context.post.id),
+              this.env.DB.prepare('INSERT INTO attempts(id,run_id,platform,message,created_at) VALUES(?,?,?,?,?)').bind(crypto.randomUUID(), runId, platform, message, now()),
+            ]);
+          });
+          deferred = true;
+          continue;
+        }
         await step.do(`${platform} record failure`, async () => {
           const t = await target(this.env, context.post.id, platform);
           if (t.status === 'success') return;
@@ -537,6 +571,12 @@ export class PublishPost extends WorkflowEntrypoint<Env, { runId: string }> {
         // Leave them pending so the next run (fresh budget) publishes them.
         if (isSubrequestLimit(error)) break;
       }
+    }
+    if (deferred) {
+      await step.do('finalize deferred run', async () => {
+        await this.env.DB.prepare("UPDATE runs SET status='complete',finished_at=? WHERE id=?").bind(now(), runId).run();
+      });
+      return { runId };
     }
     await step.do('finalize publishing run', async () => {
       const ts = (
