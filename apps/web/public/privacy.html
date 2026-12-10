@@ -21,17 +21,17 @@
 <h2>Data we collect</h2>
 <ul>
 <li><strong>Sign-in details.</strong> When the workspace owner signs in with Google, we receive their name, email address and Google account ID. We use them only to sign the owner in.</li>
-<li><strong>Instagram account data.</strong> When a business connects Instagram, we receive its Instagram Professional account ID and username, and an access token. These come through the <code>instagram_business_basic</code> and <code>instagram_business_content_publish</code> permissions.</li>
+<li><strong>Instagram account data.</strong> When a business connects Instagram, we receive its Instagram Professional account ID and username, and an access token. These come through the <code>instagram_business_basic</code> and <code>instagram_business_content_publish</code> permissions. With <code>instagram_business_manage_insights</code> we also read performance numbers for the account and for the posts PostPilot published (for example reach, views, likes and follower count), so the business can see how its posts are doing.</li>
 <li><strong>Facebook Page data</strong> (if connected): the Page ID, Page name and a Page access token, used to publish to that Page.</li>
 <li><strong>YouTube data</strong> (if connected): the channel ID and title, and a token that lets PostPilot upload videos the owner chose.</li>
 <li><strong>Content you upload.</strong> The videos, images, titles, captions and schedules you create in PostPilot, plus the publishing results (post IDs, errors).</li>
 </ul>
-<p>We do not collect followers, direct messages, comments, contacts or any data about the people who view your posts.</p>
+<p>We do not collect the identities of followers or viewers, direct messages, comment text or contacts. Insights are totals only, never data about individual people.</p>
 
 <h2>How we use data</h2>
 <ul>
 <li>To publish the content you choose, to the accounts you connected, at the time you choose.</li>
-<li>To show you which accounts are connected and whether each post was published.</li>
+<li>To show you which accounts are connected, whether each post was published, and how it performed.</li>
 <li>To refresh access tokens so scheduled posts keep working.</li>
 <li>If you ask for AI caption suggestions, the selected media and text are sent to Google's Gemini API to generate them. This happens only when you request it.</li>
 </ul>
