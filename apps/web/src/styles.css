@@ -146,3 +146,7 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#f1f5f9;
   .reference-summary{align-items:flex-start;flex-wrap:wrap}
   .project-editor .page-heading>.btn{width:100%}
 }
+
+.login-legal { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 22px; font-size: 13px; }
+.login-legal a { color: inherit; opacity: 0.7; text-decoration: none; }
+.login-legal a:hover { opacity: 1; text-decoration: underline; }

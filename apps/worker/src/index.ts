@@ -12,6 +12,7 @@ import { companion, expireJobs } from './companion';
 import { gemini } from './gemini';
 import { connect, cleanupConnect } from './connect';
 import { instagramStats, syncInstagramStats } from './stats';
+import { metaCallbacks } from './meta-callbacks';
 export { PublishPost } from './publish';
 export const app = new Hono<AppEnv>();
 app.use(
@@ -33,6 +34,7 @@ app.route('/api/auth', auth);
 app.route('/api/keys', apiKeys);
 app.route('/api/oauth', oauth);
 app.route('/api/connect', connect);
+app.route('/api/meta', metaCallbacks);
 app.route('/api/media', media);
 app.route('/api/ai', gemini);
 app.route('/api/companion', companion);

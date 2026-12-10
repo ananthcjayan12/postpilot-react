@@ -35,6 +35,11 @@ export function Login() {
               <div><CheckCircle2 size={17} /> Encrypted account credentials</div>
               <div><CheckCircle2 size={17} /> Official YouTube + Meta APIs</div>
             </div>
+            <nav className="login-legal">
+              <a href="/privacy">Privacy Policy</a>
+              <a href="/terms">Terms of Service</a>
+              <a href="/data-deletion">Data deletion</a>
+            </nav>
           </div>
         </section>
       </div>
