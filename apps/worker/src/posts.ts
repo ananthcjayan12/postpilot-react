@@ -97,6 +97,7 @@ export async function postJson(env: Env, p: PostRow, suppliedTargets?: Target[])
       ? { id: p.instagram_account, username: p.instagram_username || undefined }
       : undefined,
     instagramTrial: p.instagram_trial === 'manual' || p.instagram_trial === 'performance' ? p.instagram_trial : null,
+    aiGenerated: p.ai_generated === 1,
     youtubeChannel: p.youtube_channel ? { id: p.youtube_channel } : undefined,
     youtubePrivacy: p.youtube_privacy || 'public',
     targetStatuses: Object.fromEntries(targets.map((t) => [t.platform, t.status])),
@@ -137,7 +138,7 @@ api.post('/posts', async (c) => {
     status = v.action === 'draft' ? 'draft' : v.action === 'schedule' ? 'scheduled' : 'publishing';
   const statements = [
     c.env.DB.prepare(
-      'INSERT INTO posts(id,user_id,media_id,title,caption,status,scheduled_for,created_at,updated_at,attempts,hashtags,thumbnail_media_id,thumbnail_text,thumbnail_ideas,carousel_media_ids,instagram_account,instagram_username,instagram_trial,youtube_channel,youtube_privacy) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+      'INSERT INTO posts(id,user_id,media_id,title,caption,status,scheduled_for,created_at,updated_at,attempts,hashtags,thumbnail_media_id,thumbnail_text,thumbnail_ideas,carousel_media_ids,instagram_account,instagram_username,instagram_trial,youtube_channel,youtube_privacy,ai_generated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
     ).bind(
       id,
       user,
@@ -159,6 +160,7 @@ api.post('/posts', async (c) => {
       trial,
       ytChannel?.channelId ?? null,
       v.platforms.includes('youtube') ? v.youtubePrivacy ?? null : null,
+      v.aiGenerated ? 1 : null,
     ),
     ...v.platforms.map((p) =>
       c.env.DB.prepare('INSERT INTO targets(post_id,platform,data) VALUES(?,?,?)').bind(
@@ -217,7 +219,7 @@ api.put('/posts/:id', async (c) => {
   const time = now();
   await c.env.DB.batch([
     c.env.DB.prepare(
-      'UPDATE posts SET media_id=?,title=?,caption=?,status=?,scheduled_for=?,updated_at=?,last_error=NULL,hashtags=?,thumbnail_media_id=?,thumbnail_text=?,thumbnail_ideas=?,carousel_media_ids=?,instagram_account=?,instagram_username=?,instagram_trial=?,youtube_channel=?,youtube_privacy=? WHERE id=? AND user_id=?',
+      'UPDATE posts SET media_id=?,title=?,caption=?,status=?,scheduled_for=?,updated_at=?,last_error=NULL,hashtags=?,thumbnail_media_id=?,thumbnail_text=?,thumbnail_ideas=?,carousel_media_ids=?,instagram_account=?,instagram_username=?,instagram_trial=?,youtube_channel=?,youtube_privacy=?,ai_generated=? WHERE id=? AND user_id=?',
     ).bind(
       v.mediaId,
       v.title,
@@ -235,6 +237,7 @@ api.put('/posts/:id', async (c) => {
       trial,
       ytChannel?.channelId ?? null,
       v.platforms.includes('youtube') ? v.youtubePrivacy ?? post.youtube_privacy ?? null : null,
+      v.aiGenerated === undefined ? post.ai_generated ?? null : v.aiGenerated ? 1 : null,
       id,
       user,
     ),

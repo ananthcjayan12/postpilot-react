@@ -287,6 +287,8 @@ export async function createInstagram(env: Env, post: PostRow, media: MediaRow) 
   if (t.value.container || t.status === 'success') return;
   const grant = await instagramGrant(env, post.user_id, post.instagram_account);
   if (!grant.userId) throw new NonRetryableError('Instagram connection is missing an account ID.');
+  // Instagram's "AI info" label (Meta, 2026-06): on the reel, image or carousel container (never on carousel children).
+  const ai = post.ai_generated === 1;
   const carouselIds: string[] = JSON.parse(post.carousel_media_ids || '[]');
   if (carouselIds.length) {
     const ids = [media.id, ...carouselIds];
@@ -304,7 +306,7 @@ export async function createInstagram(env: Env, post: PostRow, media: MediaRow) 
     const result = await checked(await fetch(instagramGraph(env, `${grant.userId}/media`), {
       method: 'POST',
       headers: { Authorization: `Bearer ${grant.accessToken}` },
-      body: new URLSearchParams({ media_type: 'CAROUSEL', children: children.join(','), caption: `${post.caption}${post.hashtags ? `\n\n${post.hashtags}` : ''}`.slice(0, 2200) }),
+      body: new URLSearchParams({ media_type: 'CAROUSEL', children: children.join(','), caption: `${post.caption}${post.hashtags ? `\n\n${post.hashtags}` : ''}`.slice(0, 2200), ...(ai ? { is_ai_generated: 'true' } : {}) }),
     }));
     if (!result.id) throw new NonRetryableError('Instagram returned no carousel container ID.');
     await save(env, post.id, 'instagram', 'processing', { children, container: result.id });
@@ -324,6 +326,7 @@ export async function createInstagram(env: Env, post: PostRow, media: MediaRow) 
           caption, media_type: 'REELS', video_url: await delivery(env, media.id),
           ...(post.thumbnail_media_id ? { cover_url: await delivery(env, post.thumbnail_media_id) } : {}),
           trial_params: { graduation_strategy: trial },
+          ...(ai ? { is_ai_generated: true } : {}),
         }),
       }
     : {
@@ -334,6 +337,7 @@ export async function createInstagram(env: Env, post: PostRow, media: MediaRow) 
           ...(media.mime.startsWith('video/')
             ? { media_type: 'REELS', video_url: await delivery(env, media.id), share_to_feed: 'true', ...(post.thumbnail_media_id ? { cover_url: await delivery(env, post.thumbnail_media_id) } : {}) }
             : { image_url: await delivery(env, media.id) }),
+          ...(ai ? { is_ai_generated: 'true' } : {}),
         }),
       };
   const result = await checked(await fetch(instagramGraph(env, `${grant.userId}/media`), request));

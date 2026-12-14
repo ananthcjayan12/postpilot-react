@@ -48,6 +48,8 @@ export type PostRow = {
   instagram_username?: string | null;
   /** 'manual' | 'performance': publish the reel as an Instagram trial reel. */
   instagram_trial?: string | null;
+  /** 1: Instagram's AI info label (is_ai_generated). */
+  ai_generated?: number | null;
   /** YouTube channel ID to publish to; NULL: the default channel. */
   youtube_channel?: string | null;
   /** 'public' | 'unlisted' | 'private'; NULL: public. */

@@ -41,6 +41,11 @@ export const postInput = z.object({
    * from the Instagram app; 'performance': Instagram shares it when it does well. null or omitted: a normal reel.
    */
   instagramTrial: instagramTrialSchema.nullable().optional(),
+  /**
+   * Instagram's "AI info" label: true marks the post as made with AI (is_ai_generated on the container; Meta, 2026-06).
+   * Omitted on an edit: keeps what the post had. false or null: not marked.
+   */
+  aiGenerated: z.boolean().nullable().optional(),
   /** YouTube channel to publish to: its channel ID (UC…) or @handle. Omit for the default channel. */
   youtubeChannel: z.string().trim().max(300).nullable().optional(),
   /** Who can watch the YouTube video. Omitted: public. */

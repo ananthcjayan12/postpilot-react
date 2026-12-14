@@ -957,6 +957,37 @@ describe('Instagram channels', () => {
     expect(body.get('share_to_feed')).toBe('true');
     expect(body.get('trial_params')).toBeNull();
   });
+  it('stores the AI label, keeps it on edits that omit it, clears it with false', async () => {
+    await connectDefault('drpoojasatheesh', '111');
+    const { media } = await seed('instagram');
+    const input = { title: 'Reel', mediaId: media.id, platforms: ['instagram'], action: 'draft', instagramAccount: '@drpoojasatheesh' };
+    const post = await (await call('/api/posts', 'POST', { ...input, aiGenerated: true })).json() as any;
+    expect(post.aiGenerated).toBe(true);
+    expect((await (await call(`/api/posts/${post.id}`, 'PUT', input)).json() as any).aiGenerated).toBe(true);
+    expect((await (await call(`/api/posts/${post.id}`, 'PUT', { ...input, aiGenerated: false })).json() as any).aiGenerated).toBe(false);
+    expect((await (await call('/api/posts', 'POST', input)).json() as any).aiGenerated).toBe(false);
+  });
+  it('sends is_ai_generated on normal and trial reel containers when the post is marked AI', async () => {
+    await connectDefault('drpoojasatheesh', '111');
+    const publicEnv = { ...e, APP_ORIGIN: 'https://postpilot.example' } as Env;
+    for (const trial of [null, 'performance'] as const) {
+      const { post, media } = await seed('instagram');
+      await e.DB.prepare('UPDATE posts SET instagram_trial=?,ai_generated=1 WHERE id=?').bind(trial, post.id).run();
+      const current = (await e.DB.prepare('SELECT * FROM posts WHERE id=?').bind(post.id).first<PostRow>())!;
+      mockProvider('https://graph.instagram.com/v25.0/111/media', { id: `container-ai-${trial}` }, 'POST');
+      sent = [];
+      await createInstagram(publicEnv, current, media);
+      const body = sent.find((r) => r.url.endsWith('/111/media'))!.body;
+      if (trial) expect(JSON.parse(String(body)).is_ai_generated).toBe(true);
+      else expect((body as URLSearchParams).get('is_ai_generated')).toBe('true');
+    }
+    const { post, media } = await seed('instagram');
+    const plain = (await e.DB.prepare('SELECT * FROM posts WHERE id=?').bind(post.id).first<PostRow>())!;
+    mockProvider('https://graph.instagram.com/v25.0/111/media', { id: 'container-plain' }, 'POST');
+    sent = [];
+    await createInstagram(publicEnv, plain, media);
+    expect((sent.find((r) => r.url.endsWith('/111/media'))!.body as URLSearchParams).get('is_ai_generated')).toBeNull();
+  });
   it('publishes with the channel token and account, not the default', async () => {
     await connectDefault('drpoojasatheesh', '111');
     await connectChannel(e, 'jithin_the_designer', '222');
