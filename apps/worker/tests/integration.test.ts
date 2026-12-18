@@ -1062,6 +1062,27 @@ describe('Instagram channels', () => {
       expect(await syncInstagramStats(e, { budget: 10, at: at + 180000 })).toMatchObject({ calls: 3, errors: [] });
       expect((await (await call('/api/instagram/stats')).json() as any).state.error).toBeNull();
     });
+    it('skips one post Instagram cannot open and reads the rest, without asking to reconnect', async () => {
+      await connectDefault('drpoojasatheesh', '111');
+      mockProvider(listUrl, { data: [
+        { id: 'gone', media_type: 'VIDEO', permalink: 'https://www.instagram.com/reel/gone/', timestamp: '2026-12-08T09:00:00+0000' },
+        { id: 'm1', media_type: 'VIDEO', permalink: 'https://www.instagram.com/reel/abc/', timestamp: '2026-12-08T10:00:00+0000' },
+      ] });
+      mockProvider(graph('111', { fields: 'followers_count,media_count' }), { followers_count: 1200, media_count: 40 });
+      mockProvider(accountUrl(ACCOUNT_METRICS), { data: [{ name: 'views', total_value: { value: 5000 } }] });
+      const unsupported = { error: { message: "Unsupported get request. Object with ID 'gone' does not exist, cannot be loaded due to missing permissions, or does not support this operation", code: 100, error_subcode: 33 } };
+      mockProvider(graph('gone/insights', { metric: REEL_METRICS.join(',') }), unsupported, 'GET', 400);
+      mockProvider(graph('gone/insights', { metric: CORE_METRICS.join(',') }), unsupported, 'GET', 400);
+      mockProvider(graph('m1/insights', { metric: REEL_METRICS.join(',') }), { data: [{ name: 'views', values: [{ value: 900 }] }, { name: 'reels_skip_rate', values: [{ value: 54.1 }] }] });
+      const summary = await syncInstagramStats(e, { budget: 10, at });
+      expect(summary).toMatchObject({ refreshed: 1, failed: 1, errors: [] });
+      const stats = await (await call('/api/instagram/stats?account=@drpoojasatheesh')).json() as any;
+      expect(stats.state.error).toBeNull();
+      expect(stats.media.find((m: any) => m.id === 'm1').metrics).toEqual({ views: 900, reels_skip_rate: 54.1 });
+      expect(stats.media.find((m: any) => m.id === 'gone').metricsError).toContain('does not exist');
+      const row: any = await e.DB.prepare("SELECT next_fetch_at FROM ig_media WHERE media_id='gone'").first();
+      expect(row.next_fetch_at).toBe(at + 7 * 86400000);
+    });
   });
 });
 describe('connecting from another app', () => {

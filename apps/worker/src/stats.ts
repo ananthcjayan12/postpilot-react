@@ -43,7 +43,11 @@ async function graph(env: Env, path: string, token: string): Promise<GraphResult
   if (response.ok) return { ok: true, body };
   const code = Number(body?.error?.code);
   const message = String(body?.error?.message || `Instagram request failed (${response.status})`).slice(0, 300);
-  const auth = response.status === 401 || response.status === 403 || [10, 190, 200].includes(code) || /permission/i.test(message);
+  // One post Instagram will not open (deleted, a collab post owned by someone else) answers code 100, "Unsupported get request.
+  // Object with ID … does not exist, cannot be loaded due to missing permissions…". That is about the post, not the account's
+  // permission, so it must not stop the account's other posts (on 18 Dec one such post left 11 of @drpoojasatheesh's reels unread).
+  const missing = code === 100 && /does not exist|unsupported get request/i.test(message);
+  const auth = !missing && (response.status === 401 || response.status === 403 || [10, 190, 200].includes(code) || /permission/i.test(message));
   const transient = response.status === 429 || response.status >= 500 || [1, 2, 4, 17, 32, 613].includes(code);
   return { ok: false, status: response.status, message, auth: auth && !transient, transient };
 }
@@ -181,7 +185,8 @@ export async function syncInstagramStats(env: Env, options: SyncOptions): Promis
       if (!result.ok && result.transient) { summary.errors.push(`Instagram is busy: ${result.message}`); break; }
       const time = now();
       if (!result.ok) {
-        // Some posts have no insights (for example ones made before the account was a professional account).
+        // Some posts have no insights (for example ones made before the account was a professional account), and some can no
+        // longer be opened (deleted, or a collab post owned by someone else): the post waits a week, the others go on.
         summary.failed++;
         await env.DB.prepare('UPDATE ig_media SET metrics_error=?,fetched_at=?,next_fetch_at=? WHERE user_id=? AND account_id=? AND media_id=?')
           .bind(result.message, time, at + 7 * DAY, account.user, account.accountId, media.media_id).run();
